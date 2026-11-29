@@ -57,6 +57,9 @@ state.pricingHistory = { rows: [], loading: false, loaded: false, error: '' };
 state.wasteFilters = {
   from: '', to: '', timeFrom: '', timeTo: '', ingredient: 'All', reason: 'All', staff: 'All'
 };
+state.wasteView = 'ingredient';
+state.wasteFiltersExpanded = false;
+state.wasteInsightsExpanded = false;
 state.receivingDraft = [];
 state.receivingForm = {};
 state.reservationFilter = 'All';
@@ -1109,7 +1112,7 @@ function renderNavItem(view, icon, label, options = {}) {
   let badge = '';
   if (view === 'reservations') {
     const pending = all('reservations').filter(item => item.status === 'Pending').length;
-    if (pending) badge = `<b class="nav-badge" title="${pending} pending reservations" aria-label="${pending} pending reservations">${pending > 9 ? '9+' : pending}</b>`;
+    if (pending) badge = `<b class="nav-badge" title="${pending} pending reservations across all dates" aria-label="${pending} pending reservations across all dates">${pending > 9 ? '9+' : pending}</b>`;
   } else if (view === 'ingredients') {
     const count = lowStock().length;
     if (count) badge = `<b class="nav-badge" title="${count} low-stock ingredients" aria-label="${count} low-stock ingredients">${count > 9 ? '9+' : count}</b>`;
@@ -1148,6 +1151,7 @@ function createActions() {
 }
 
 function renderCreateMenu() {
+  if (state.view === 'waste') return '';
   const actions = createActions();
   if (!actions.length) return '';
   return `<div class="shell-popover-wrap">
@@ -2240,7 +2244,7 @@ function roleDashboard() {
   const revenueDashboardErrorPanel = canAccessRevenue() && revenueDashboardError
     ? `<div class="panel error-state" role="alert">${esc(revenueDashboardError)} <button class="ghost-btn" data-action="retry-revenue-dashboard">Retry dashboard</button></div>`
     : '';
-  const fohMetrics = canAccess('reservations') ? `<div class="panel"><div class="panel-title">Front-of-house today</div><div class="metric-grid compact-metric-grid">${metric('Reservations', todayReservations.length, shellIcon('calendar'), 'orange-icon', 'Scheduled today')}${metric('Walk-ins', todayWalkIns, shellIcon('person'), 'purple-icon', 'Recorded today')}${metric('Seated covers', seatedCovers, shellIcon('check'), 'green-icon', 'Currently seated')}</div></div>` : '';
+  const fohMetrics = canAccess('reservations') ? `<div class="panel front-of-house-panel"><div class="panel-title">Front-of-house today</div><div class="metric-grid compact-metric-grid">${metric('Reservations', todayReservations.length, shellIcon('calendar'), 'orange-icon', 'Scheduled today')}${metric('Walk-ins', todayWalkIns, shellIcon('person'), 'purple-icon', 'Recorded today')}${metric('Seated covers', seatedCovers, shellIcon('check'), 'green-icon', 'Currently seated')}</div></div>` : '';
   const inventoryDashboardPanels = `<div class="dashboard-grid inventory-control-grid">${inventoryHealthPanel}<div class="inventory-dashboard-side-rail">${expiringSoonPanel}${recentActivityPanel}</div></div>`;
   const operationalPanels = state.role === 'Inventory Clerk'
     ? inventoryDashboardPanels
@@ -2385,7 +2389,10 @@ function ingredientCardsPage() {
       ? `<div class="product-stock-progress-note is-unavailable">${coverageText}</div>`
       : `<div class="product-stock-progress" role="progressbar" aria-label="${esc(item.name)} stock relative to minimum" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${coverage}" aria-valuetext="${esc(coverageText)}"><span class="product-stock-progress-fill ${progressClass}" style="width:${coverage}%"></span></div><div class="product-stock-progress-note">${coverageText}</div>`;
     const batchSnapshot = batchSnapshots.get(String(item.id));
-    return `<article class="catalog-card ingredient-product-card"><div class="catalog-card-top"><span class="ingredient-dot large-dot">${esc(item.name[0] || '?')}</span><div class="product-status-group"><span class="status ${statusClass}">${status}</span>${item.isActive === false ? '<span class="product-active-status is-inactive">Inactive</span>' : ''}</div></div><h3>${esc(item.name)}</h3><span class="tag">${esc(item.category)}</span><div class="product-stock-section"><div class="product-stock-readouts"><div><small>Current stock</small><strong>${formatStockQuantity(item.stock)} <em>${esc(item.unit)}</em></strong></div><div><small>Minimum stock</small><strong>${formatStockQuantity(item.minimum)} <em>${esc(item.unit)}</em></strong></div></div>${progress}</div>${inventoryCardBatchIntelligence(batchSnapshot)}<div class="catalog-card-footer product-card-footer"><span class="product-cost-summary">${canSeeCost ? `<small>Cost / unit</small><strong>${money(item.cost)}</strong>` : ''}</span><div class="product-card-actions"><button type="button" class="product-view-details" data-action="view-ingredient" data-id="${esc(item.id)}" aria-label="View details for ${esc(item.name)}">View details</button>${actions('ingredient', item.id, item, { includeView: false })}</div></div></article>`;
+    const expiredBatchNotice = batchSnapshot.nearestExpiry?.expiry.status === 'Expired'
+      ? '<span class="product-active-status is-expired">Expired batch</span>'
+      : '';
+    return `<article class="catalog-card ingredient-product-card"><div class="catalog-card-top"><span class="ingredient-dot large-dot ingredient-product-initial" aria-hidden="true">${esc(item.name[0] || '?')}</span><div class="product-status-group"><span class="status ${statusClass}">${status}</span>${expiredBatchNotice}${item.isActive === false ? '<span class="product-active-status is-inactive">Inactive</span>' : ''}</div></div><h3>${esc(item.name)}</h3><span class="tag">${esc(item.category)}</span><div class="product-stock-section"><div class="product-stock-readouts"><div><small>Current stock</small><strong>${formatStockQuantity(item.stock)} <em>${esc(item.unit)}</em></strong></div><div><small>Minimum stock</small><strong>${formatStockQuantity(item.minimum)} <em>${esc(item.unit)}</em></strong></div></div>${progress}</div>${inventoryCardBatchIntelligence(batchSnapshot)}<div class="catalog-card-footer product-card-footer"><span class="product-cost-summary">${canSeeCost ? `<small>Cost / unit</small><strong>${money(item.cost)}</strong>` : ''}</span><div class="product-card-actions"><button type="button" class="product-view-details" data-action="view-ingredient" data-id="${esc(item.id)}" aria-label="View details for ${esc(item.name)}">View details</button>${actions('ingredient', item.id, item, { includeView: false })}</div></div></article>`;
   }).join('') : `<div class="panel empty-state">No ingredients match these filters.${canManageProducts ? '<button class="primary-btn" data-action="open-ingredient">+ New Product</button>' : ''}</div>`;
   const tableMarkup = `<div class="panel table-panel"><div class="table-scroll"><table data-table="inventory"><thead><tr>${[['name','Ingredient'],['stock','Stock'],...(canSeeCost ? [['cost','Cost / unit']] : []),['status','Status'],['','']].map(([key, label]) => key ? `<th${key === 'cost' ? ' class="mobile-hidden-cell"' : ''}><button class="sort-header" data-sort-ingredient="${key}">${label} ↕</button></th>` : '<th></th>').join('')}</tr></thead><tbody>${sorted.length ? sorted.map(item => {
     const status = stockStatus(item);
@@ -2450,22 +2457,48 @@ function recipeCardsPage() {
       const supportMarkup = !active
         ? '<div class="recipe-support-copy"><small>Production support</small><strong>Unavailable</strong></div>'
         : `<div class="recipe-support-copy"><small>Production support</small><strong>${supportedPortions > 0 ? `Enough for ${fullBatches} full batch${fullBatches === 1 ? '' : 'es'} · ${supportedPortions} portions` : 'Inventory shortage detected'}</strong></div>`;
-      const shortageLines = readiness?.lines.filter(line =>
-        line.available < line.required || (line.product && line.available <= line.product.minimum)
+      const shortageLines = readiness?.lines.filter(line => line.available < line.required) || [];
+      const lowStockLines = readiness?.lines.filter(line =>
+        line.product
+        && line.available >= line.required
+        && line.available <= Number(line.product.minimum)
       ) || [];
-      const lowStockNames = [...new Set(shortageLines.map(line => line.product?.name).filter(Boolean))].slice(0, 3);
-      const stockRiskMarkup = lowStockNames.length
-        ? `<div class="recipe-stock-risk"><strong>Watch</strong><span>${lowStockNames.map(name => esc(name)).join(', ')}</span></div>`
+      const shortageMarkup = shortageLines.length
+        ? `<div class="recipe-stock-risk is-shortage"><strong>Shortage</strong><ul>${shortageLines.map(line => {
+          const unit = line.product?.unit || 'unit';
+          const shortBy = Math.max(0, Number(line.required) - Number(line.available));
+          return `<li>${esc(line.product?.name || 'Unknown ingredient')}: short ${formatStockQuantity(shortBy)} ${esc(unit)} · ${formatStockQuantity(line.available)} / ${formatStockQuantity(line.required)} ${esc(unit)}</li>`;
+        }).join('')}</ul></div>`
+        : '';
+      const lowStockMarkup = lowStockLines.length
+        ? `<div class="recipe-stock-risk is-low-stock"><strong>Near minimum</strong><ul>${lowStockLines.map(line => {
+          const unit = line.product.unit || 'unit';
+          return `<li>${esc(line.product.name)}: ${formatStockQuantity(line.available)} ${esc(unit)} available · minimum ${formatStockQuantity(line.product.minimum)} ${esc(unit)}</li>`;
+        }).join('')}</ul></div>`
+        : '';
+      const stockRiskMarkup = `${shortageMarkup}${lowStockMarkup}`;
+      const expiredStockLines = readiness?.lines.flatMap(line =>
+        (line.expiredBatches || []).map(expiredBatch => ({ ...expiredBatch, product: line.product }))
+      ) || [];
+      const expiredStockMarkup = expiredStockLines.length
+        ? `<div class="recipe-fefo is-expired"><strong>Expired stock excluded</strong>${expiredStockLines.map(({ product, batch, expiry }) => `<span class="recipe-fefo-item is-expired">${esc(product?.name || 'Ingredient')}: ${esc(inventoryBatchLabel(batch))} · ${esc(inventoryExpiryLabel(expiry.daysUntilExpiry))} · ${formatStockQuantity(batch.quantityRemaining)} ${esc(product?.unit || 'unit')}</span>`).join('')}</div>`
         : '';
       const fefoLines = readiness?.lines
         .filter(line => line.firstBatch && line.expiry)
         .sort((left, right) => String(left.expiry).localeCompare(String(right.expiry)))
         .slice(0, 2) || [];
+      const fefoUrgencyClass = line => {
+        const daysUntilExpiry = line.expiryStatus?.daysUntilExpiry;
+        return daysUntilExpiry != null && daysUntilExpiry <= 7 ? 'is-warning' : 'is-healthy';
+      };
+      const fefoClasses = fefoLines.map(fefoUrgencyClass);
+      const fefoClass = fefoClasses.includes('is-warning') ? 'is-warning' : 'is-healthy';
+      const fefoHeading = fefoClass === 'is-warning' ? 'Use soon · FEFO' : 'FEFO recommended';
       const fefoMarkup = fefoLines.length
-        ? `<div class="recipe-fefo"><strong>FEFO recommended</strong>${fefoLines.map(line => `<span>${esc(line.product?.name || 'Ingredient')}: use ${esc(inventoryBatchLabel(line.firstBatch))} first · ${esc(inventoryExpiryLabel(line.expiryStatus?.daysUntilExpiry))}</span>`).join('')}</div>`
+        ? `<div class="recipe-fefo ${fefoClass}"><strong>${fefoHeading}</strong>${fefoLines.map((line, index) => `<span class="recipe-fefo-item ${fefoClasses[index]}">${esc(line.product?.name || 'Ingredient')}: use ${esc(inventoryBatchLabel(line.firstBatch))} first · ${esc(inventoryExpiryLabel(line.expiryStatus?.daysUntilExpiry))}</span>`).join('')}</div>`
         : '';
       return `<article class="catalog-card recipe-card${active ? '' : ' recipe-card-inactive'}">
-        <div class="catalog-card-top"><span class="recipe-icon large-dot">◇</span><span class="tag">${esc(item.category)}</span></div>
+        <div class="catalog-card-top"><span class="recipe-icon large-dot" aria-hidden="true">${esc(item.name[0] || 'R')}</span><span class="tag">${esc(item.category)}</span></div>
         <h3>${esc(item.name)}</h3>
         ${readinessMarkup}
         <div class="recipe-prep-summary">
@@ -2474,6 +2507,7 @@ function recipeCardsPage() {
         </div>
         ${supportMarkup}
         ${stockRiskMarkup}
+        ${expiredStockMarkup}
         ${fefoMarkup}
         <div class="recipe-production-status" aria-label="${esc(item.name)} today production status">
           <span><small>Target</small><strong>${progress.target}</strong></span>
@@ -2519,6 +2553,8 @@ function logsPage(type) {
     const records = all('wasteLogs');
     const preparedRecords = all('preparedFoodWasteLogs');
     const filters = state.wasteFilters;
+    const wasteView = state.wasteView === 'prepared' ? 'prepared' : 'ingredient';
+    state.wasteView = wasteView;
     const recipesByLogId = new Map(all('productionLogs').map(log => [log.id, log]));
     const matches = records.filter(item => {
       const product = ingredient(item.ingredientId);
@@ -2627,30 +2663,87 @@ function logsPage(type) {
         .reduce((sum, item) => sum + Number(item.quantity || 0), 0);
       wasteTrend.push({ key, label: date.toLocaleDateString('en-PH', { weekday: 'short' }), ingredientCount, preparedPortions });
     }
-    const trendMax = Math.max(1, ...wasteTrend.flatMap(item => [item.ingredientCount, item.preparedPortions]));
+    const trendValue = item => wasteView === 'ingredient' ? item.ingredientCount : item.preparedPortions;
+    const trendLabel = wasteView === 'ingredient' ? 'ingredient entries' : 'prepared portions';
+    const trendClass = wasteView === 'ingredient' ? 'ingredient-trend' : 'prepared-trend';
+    const trendMax = Math.max(1, ...wasteTrend.map(trendValue));
     const trendMarkup = wasteTrend.map(item => {
-      const ingredientHeight = Math.max(item.ingredientCount ? 8 : 3, Math.round(item.ingredientCount / trendMax * 46));
-      const preparedHeight = Math.max(item.preparedPortions ? 8 : 3, Math.round(item.preparedPortions / trendMax * 46));
-      return `<div class="waste-trend-bar-item" title="${esc(item.key)}: ${item.ingredientCount} ingredient entries · ${item.preparedPortions} prepared portions"><div class="waste-trend-pair"><i class="ingredient-trend" style="height:${ingredientHeight}px"></i><i class="prepared-trend" style="height:${preparedHeight}px"></i></div><small>${esc(item.label)}</small></div>`;
+      const value = trendValue(item);
+      const height = Math.max(value ? 8 : 3, Math.round(value / trendMax * 46));
+      return `<div class="waste-trend-bar-item" title="${esc(item.key)}: ${value} ${trendLabel}"><div class="waste-trend-pair"><i class="${trendClass}" style="height:${height}px"></i></div><small>${esc(item.label)}</small></div>`;
     }).join('');
     const reasonOptions = [...new Set([...wasteReasons, ...preparedFoodWasteReasons, ...records.map(item => item.reason), ...preparedRecords.map(item => item.reason)].filter(Boolean))].sort((a, b) => a.localeCompare(b));
-    const filterMarkup = `<div class="waste-filters">
-      <label>From date<input data-waste-filter="from" type="date" value="${esc(filters.from)}"></label>
-      <label>To date<input data-waste-filter="to" type="date" value="${esc(filters.to)}"></label>
-      <label>Time from<input data-waste-filter="timeFrom" type="time" value="${esc(filters.timeFrom)}"></label>
-      <label>Time to<input data-waste-filter="timeTo" type="time" value="${esc(filters.timeTo)}"></label>
-      <label>Ingredient waste only<select data-waste-filter="ingredient"><option value="All">All ingredients</option>${all('ingredients').slice().sort((a, b) => a.name.localeCompare(b.name)).map(item => `<option value="${esc(item.id)}" ${filters.ingredient === item.id ? 'selected' : ''}>${esc(item.name)}</option>`).join('')}</select></label>
-      <label>Reason<select data-waste-filter="reason"><option value="All">All reasons</option>${reasonOptions.map(reason => `<option value="${esc(reason)}" ${filters.reason === reason ? 'selected' : ''}>${esc(reason)}</option>`).join('')}</select></label>
-      <label>Staff<select data-waste-filter="staff"><option value="All" ${filters.staff === 'All' ? 'selected' : ''}>Everyone</option><option value="Mine" ${filters.staff === 'Mine' ? 'selected' : ''}>My entries</option><option value="Others" ${filters.staff === 'Others' ? 'selected' : ''}>Other staff</option><option value="Legacy" ${filters.staff === 'Legacy' ? 'selected' : ''}>Older entries</option></select></label>
-      <span class="waste-filter-actions"><button class="primary-btn compact-btn" data-action="apply-waste-filters">Apply</button><button class="ghost-btn compact-btn" data-action="clear-waste-filters">Clear</button></span>
+    const advancedFilterCount = [
+      Boolean(filters.timeFrom),
+      Boolean(filters.timeTo),
+      filters.reason !== 'All',
+      filters.staff !== 'All',
+      wasteView === 'ingredient' && filters.ingredient !== 'All'
+    ].filter(Boolean).length;
+    const hasActiveFilters = Boolean(String(state.query || '').trim())
+      || Boolean(filters.from || filters.to || filters.timeFrom || filters.timeTo)
+      || filters.reason !== 'All'
+      || filters.staff !== 'All'
+      || (wasteView === 'ingredient' && filters.ingredient !== 'All');
+    const activeWasteFilters = [
+      String(state.query || '').trim() ? `Search: ${String(state.query).trim()}` : '',
+      filters.from ? `From: ${filters.from}` : '',
+      filters.to ? `To: ${filters.to}` : '',
+      filters.timeFrom ? `Time from: ${filters.timeFrom}` : '',
+      filters.timeTo ? `Time to: ${filters.timeTo}` : '',
+      wasteView === 'ingredient' && filters.ingredient !== 'All'
+        ? `Ingredient: ${ingredient(filters.ingredient)?.name || 'Selected'}`
+        : '',
+      filters.reason !== 'All' ? `Reason: ${filters.reason}` : '',
+      filters.staff === 'Mine' ? 'Staff: My entries'
+        : filters.staff === 'Others' ? 'Staff: Other staff'
+          : filters.staff === 'Legacy' ? 'Staff: Older entries' : ''
+    ].filter(Boolean);
+    const activeFilterMarkup = activeWasteFilters.length
+      ? `<div class="waste-active-filters" aria-label="Active filters">${activeWasteFilters.map(label => `<span title="${esc(label)}">${esc(label)}</span>`).join('')}</div>`
+      : '';
+    const filterMarkup = `<div class="waste-filter-panel">
+      <div class="waste-primary-filters">
+        <label>From date<input data-waste-filter="from" type="date" value="${esc(filters.from)}"></label>
+        <label>To date<input data-waste-filter="to" type="date" value="${esc(filters.to)}"></label>
+        <details class="waste-advanced-filters" data-waste-disclosure="filters" ${state.wasteFiltersExpanded ? 'open' : ''}>
+          <summary><span>More filters</span>${advancedFilterCount ? `<b>${advancedFilterCount} active</b>` : ''}</summary>
+          <div class="waste-filters">
+            <label>Time from<input data-waste-filter="timeFrom" type="time" value="${esc(filters.timeFrom)}"></label>
+            <label>Time to<input data-waste-filter="timeTo" type="time" value="${esc(filters.timeTo)}"></label>
+            ${wasteView === 'ingredient' ? `<label>Ingredient<select data-waste-filter="ingredient"><option value="All">All ingredients</option>${all('ingredients').slice().sort((a, b) => a.name.localeCompare(b.name)).map(item => `<option value="${esc(item.id)}" ${filters.ingredient === item.id ? 'selected' : ''}>${esc(item.name)}</option>`).join('')}</select></label>` : ''}
+            <label>Reason<select data-waste-filter="reason"><option value="All">All reasons</option>${reasonOptions.map(reason => `<option value="${esc(reason)}" ${filters.reason === reason ? 'selected' : ''}>${esc(reason)}</option>`).join('')}</select></label>
+            <label>Staff<select data-waste-filter="staff"><option value="All" ${filters.staff === 'All' ? 'selected' : ''}>Everyone</option><option value="Mine" ${filters.staff === 'Mine' ? 'selected' : ''}>My entries</option><option value="Others" ${filters.staff === 'Others' ? 'selected' : ''}>Other staff</option><option value="Legacy" ${filters.staff === 'Legacy' ? 'selected' : ''}>Older entries</option></select></label>
+          </div>
+        </details>
+      </div>
+      <div class="waste-filter-actions"><button class="primary-btn compact-btn" data-action="apply-waste-filters">Apply filters</button>${hasActiveFilters ? '<button class="ghost-btn compact-btn" data-action="clear-waste-filters">Clear filters</button>' : ''}</div>
     </div>`;
-    const summaries = `<div class="waste-summary"><div><small>Ingredient waste entries</small><strong>${matches.length}</strong></div><div><small>Prepared-food entries</small><strong>${preparedMatches.length}</strong></div><div><small>Prepared portions wasted</small><strong>${Number(preparedMatches.reduce((sum, item) => sum + Number(item.quantity || 0), 0).toFixed(4))}</strong></div><div><small>Combined waste entries</small><strong>${matches.length + preparedMatches.length}</strong></div>${selectedIngredient ? `<div><small>Quantity shown</small><strong>${Number(totalQuantity.toFixed(4))} ${esc(ingredient(filters.ingredient)?.unit || '')}</strong></div>` : ''}${canSeeCosts ? `<div><small>Ingredient discarded cost</small><strong>${money(totalCost)}</strong></div>` : ''}</div>`;
-    const insights = `<div class="waste-insight-grid">
-      <section class="waste-insight-card"><h3>Top wasted ingredients</h3><p>Quantities retain each ingredient’s own stock unit.</p>${topIngredients.length ? `<ol>${topIngredients.map(item => `<li><span>${esc(item.name)}</span><strong>${Number(item.quantity.toFixed(4))} ${esc(item.unit)}</strong></li>`).join('')}</ol>` : '<p class="waste-insight-empty">No ingredient entries for these filters.</p>'}</section>
-      <section class="waste-insight-card"><h3>Top wasted dishes</h3><p>Prepared-food quantities are portions, not inventory units.</p>${topDishes.length ? `<ol>${topDishes.map(item => `<li><span>${esc(item.name)}</span><strong>${Number(item.quantity.toFixed(4))} portions</strong></li>`).join('')}</ol>` : '<p class="waste-insight-empty">No prepared-food entries for these filters.</p>'}</section>
-      <section class="waste-insight-card"><h3>Waste trend</h3><p>Last 7 Manila-local dates · red: ingredient entries · green: prepared portions.</p><div class="waste-trend-bars">${trendMarkup}</div></section>
+    const summaries = wasteView === 'ingredient'
+      ? `<div class="waste-summary"><div><small>Ingredient entries</small><strong>${matches.length}</strong></div><div><small>${selectedIngredient ? 'Quantity discarded' : 'Ingredients affected'}</small><strong>${selectedIngredient ? `${Number(totalQuantity.toFixed(4))} ${esc(ingredient(filters.ingredient)?.unit || '')}` : new Set(matches.map(item => String(item.ingredientId))).size}</strong></div>${canSeeCosts ? `<div><small>Estimated ingredient cost</small><strong>${money(totalCost)}</strong></div>` : ''}</div>`
+      : `<div class="waste-summary"><div><small>Prepared-food entries</small><strong>${preparedMatches.length}</strong></div><div><small>Portions discarded</small><strong>${Number(preparedMatches.reduce((sum, item) => sum + Number(item.quantity || 0), 0).toFixed(4))}</strong></div><div><small>Dishes affected</small><strong>${dishInsight.size}</strong></div></div>`;
+    const insightTitle = wasteView === 'ingredient' ? 'Top wasted ingredients' : 'Top wasted dishes';
+    const insightDescription = wasteView === 'ingredient'
+      ? 'Quantities keep each ingredient’s own stock unit.'
+      : 'Prepared-food quantities are portions, not inventory units.';
+    const insightRows = wasteView === 'ingredient'
+      ? topIngredients.map(item => `<li><span>${esc(item.name)}</span><strong>${Number(item.quantity.toFixed(4))} ${esc(item.unit)}</strong></li>`).join('')
+      : topDishes.map(item => `<li><span>${esc(item.name)}</span><strong>${Number(item.quantity.toFixed(4))} portions</strong></li>`).join('');
+    const insights = `<details class="waste-insights" data-waste-disclosure="insights" ${state.wasteInsightsExpanded ? 'open' : ''}>
+      <summary><span>Insights</span><small>Top items and a 7-day trend</small></summary>
+      <div class="waste-insight-grid">
+        <section class="waste-insight-card"><h3>${insightTitle}</h3><p>${insightDescription}</p>${insightRows ? `<ol>${insightRows}</ol>` : '<p class="waste-insight-empty">No entries for these filters.</p>'}</section>
+        <section class="waste-insight-card"><h3>Waste trend</h3><p>Last 7 Manila-local dates · ${trendLabel}.</p><div class="waste-trend-bars">${trendMarkup}</div></section>
+      </div>
+    </details>`;
+    const wasteTabs = `<div class="waste-type-tabs" role="group" aria-label="Waste record type">
+      <button type="button" class="${wasteView === 'ingredient' ? 'active' : ''}" data-waste-view="ingredient" aria-pressed="${wasteView === 'ingredient'}"><span><strong>Ingredient waste</strong><small>Deducts raw inventory stock</small></span><b>${matches.length}</b></button>
+      <button type="button" class="${wasteView === 'prepared' ? 'active' : ''}" data-waste-view="prepared" aria-pressed="${wasteView === 'prepared'}"><span><strong>Prepared food / leftovers</strong><small>Tracks discarded portions only</small></span><b>${preparedMatches.length}</b></button>
     </div>`;
-    return `${pageHeader('Kitchen operations', 'Waste logs', 'Choose ingredient waste to deduct raw stock, or prepared-food waste to record discarded dishes without changing ingredient inventory.', '<button class="primary-btn" data-action="open-waste">+ Log waste</button>')}<div class="panel waste-history-panel"><div class="waste-toolbar"><div class="search-box">⌕<input id="tableSearch" placeholder="Search waste, reason, dish, or notes..." value="${esc(state.query)}"></div><span class="record-count">${matches.length + preparedMatches.length} entries</span></div>${filterMarkup}${summaries}${insights}<h2 class="waste-section-title">Ingredient waste</h2><p class="waste-section-note">Only these entries deduct raw ingredient stock.</p><div class="table-scroll"><table><thead><tr><th>Ingredient</th><th>Quantity</th><th>Reason</th><th>Dish / batch</th><th>Date / time</th><th>Logged by</th>${canSeeCosts ? '<th>Estimated cost</th>' : ''}<th>Notes</th></tr></thead><tbody>${pagedWasteRows.length ? pagedWasteRows.join('') : `<tr><td colspan="${canSeeCosts ? 8 : 7}" class="empty-state">No ingredient waste entries match these filters.</td></tr>`}</tbody></table></div>${wastePagination}<h2 class="waste-section-title prepared-waste-title">Prepared food / leftovers</h2><p class="waste-section-note">These entries record discarded cooked food only. They never return or deduct ingredients.</p><div class="table-scroll"><table class="prepared-waste-table"><thead><tr><th>Dish</th><th>Production batch</th><th>Portions</th><th>Reason</th><th>Waste date / time</th><th>Logged by</th><th>Notes</th></tr></thead><tbody>${preparedPageRows.length ? preparedPageRows.join('') : '<tr><td colspan="7" class="empty-state">No prepared-food waste entries match these filters.</td></tr>'}</tbody></table></div>${preparedPagination}</div>`;
+    const tableMarkup = wasteView === 'ingredient'
+      ? `<section class="waste-log-section"><div class="waste-log-heading"><div><h2>Ingredient waste</h2><p>Only these entries deduct raw ingredient stock.</p></div></div><div class="table-scroll"><table><thead><tr><th>Ingredient</th><th>Quantity</th><th>Reason</th><th>Dish / batch</th><th>Date / time</th><th>Logged by</th>${canSeeCosts ? '<th>Estimated cost</th>' : ''}<th>Notes</th></tr></thead><tbody>${pagedWasteRows.length ? pagedWasteRows.join('') : `<tr><td colspan="${canSeeCosts ? 8 : 7}" class="empty-state">No ingredient waste entries match these filters.</td></tr>`}</tbody></table></div>${wastePagination}</section>`
+      : `<section class="waste-log-section"><div class="waste-log-heading"><div><h2>Prepared food / leftovers</h2><p>These entries record discarded portions and never change ingredient stock.</p></div></div><div class="table-scroll"><table class="prepared-waste-table"><thead><tr><th>Dish</th><th>Production batch</th><th>Portions</th><th>Reason</th><th>Waste date / time</th><th>Logged by</th><th>Notes</th></tr></thead><tbody>${preparedPageRows.length ? preparedPageRows.join('') : '<tr><td colspan="7" class="empty-state">No prepared-food entries match these filters.</td></tr>'}</tbody></table></div>${preparedPagination}</section>`;
+    return `${pageHeader('Kitchen operations', 'Waste logs', 'Track discarded raw ingredients and prepared portions separately.', '<button class="primary-btn" data-action="open-waste">+ Log waste</button>')}<div class="panel waste-history-panel"><div class="waste-toolbar"><div class="search-box">&#9906;<input id="tableSearch" placeholder="Search waste, reason, dish, or notes..." value="${esc(state.query)}"></div></div>${wasteTabs}${filterMarkup}${activeFilterMarkup}${summaries}${insights}<div class="waste-active-log" role="region" aria-label="${wasteView === 'ingredient' ? 'Ingredient waste records' : 'Prepared food waste records'}">${tableMarkup}</div></div>`;
   }
   const records = all('productionLogs');
   const rows = records.slice().reverse()
@@ -2999,13 +3092,17 @@ function kitchenRecipeReadiness(recipe, portions) {
     const expiryStatus = firstBatch
       ? window.CostTrackLogic.batchStatus(firstBatch, manilaBusinessToday(), 3)
       : null;
+    const expiredBatches = snapshot.classified
+      .filter(({ batch, expiry }) => expiry.status === 'Expired' && Number(batch.quantityRemaining || 0) > 0)
+      .map(({ batch, expiry }) => ({ batch, expiry }));
     return {
       product,
       required,
       available: fallbackAvailable,
       firstBatch,
       expiry,
-      expiryStatus
+      expiryStatus,
+      expiredBatches
     };
   });
   const insufficient = lines.some(line => line.available < line.required);
@@ -8645,10 +8742,10 @@ function reservationsPage() {
   }).join('');
   const listLabel = unresolvedMode ? 'Unresolved bookings' : newWebsiteMode ? 'New website reservations · last 24 hours' : state.reservationDateFilter === 'Upcoming' ? 'Upcoming reservations' : state.reservationDateFilter === 'Today' ? "Today's reservations" : reservationDateLabel(selectedDate);
   const unresolvedBadge = state.unresolvedBookings.loading
-    ? '<span class="nav-badge" aria-live="polite">Unresolved · loading</span>'
-    : `<span class="nav-badge" aria-live="polite">${unresolvedRows.length} unresolved</span>`;
+    ? '<span class="nav-badge" aria-live="polite">Past unresolved · loading</span>'
+    : `<span class="nav-badge" aria-live="polite">Past unresolved · ${unresolvedRows.length}</span>`;
   const newWebsiteReservations = reservations.filter(item => window.CostTrackLogic.isRecentWebsiteReservation(item));
-  const newWebsiteFilter = `<button type="button" class="ghost-btn website-new-reservations-button" data-reservation-new-website-filter aria-pressed="${newWebsiteMode}" title="Pending website reservations submitted within the last 24 hours">New website <b>${newWebsiteReservations.length}</b></button>`;
+  const newWebsiteFilter = `<button type="button" class="ghost-btn website-new-reservations-button" data-reservation-new-website-filter aria-pressed="${newWebsiteMode}" title="Pending website reservations submitted within the last 24 hours">New website · 24h <b>${newWebsiteReservations.length}</b></button>`;
   const timelineContent = unresolvedMode
     ? timeline
     : selectedCount
@@ -8739,7 +8836,7 @@ function tableManagementPage() {
     const historyControl = staleBooking
       ? `<button type="button" class="ghost-btn compact-btn" data-action="show-unresolved-booking" data-id="${esc(booking.id)}">View unresolved booking</button>`
       : historyExists
-        ? '<button type="button" class="ghost-btn compact-btn" disabled title="Tables linked to reservation history cannot be deleted">In use</button>'
+        ? '<button type="button" class="ghost-btn compact-btn" disabled title="Tables linked to reservation history cannot be deleted">History linked</button>'
         : `<button type="button" class="danger-btn compact-btn" data-action="delete-table" data-id="${esc(table.id)}">Delete</button>`;
     return `<article class="table-management-card"><div class="table-management-card-heading"><div><small>TABLE</small><h2>${esc(table.id)}</h2></div><span class="status ${statusClass}" data-table-availability="${availability.status}">${availability.status}</span></div><div class="table-card-tags"><span class="table-type-badge">${esc(tableType === 'Unassigned' ? 'Unclassified' : tableType)}</span>${areaBadge}</div><p class="table-capacity">${Number(table.seats)} seats</p>${bookingDetails}${additionalBookings}<div class="table-management-actions">${assignable ? `<button type="button" class="primary-btn compact-btn" data-action="assign-table" data-id="${esc(table.id)}">Assign booking</button>` : ''}${['Administrator', 'Manager', 'Receptionist'].includes(state.role) && table.status === 'Needs cleaning' && availability.status === 'Needs cleaning' ? `<button type="button" class="primary-btn compact-btn" data-action="mark-table-clean" data-id="${esc(table.id)}">Mark available</button>` : ''}${canManage ? `<button type="button" class="ghost-btn compact-btn" data-action="edit-table" data-id="${esc(table.id)}">Edit</button>` : ''}${staleBooking || canManage ? historyControl : ''}</div></article>`;
   };
@@ -8752,7 +8849,7 @@ function tableManagementPage() {
     ? `<span class="table-management-header-actions"><button type="button" class="ghost-btn" data-action="apply-table-layout" ${layoutReady ? 'disabled' : ''}>${layoutReady ? 'Layout configured' : 'Set up restaurant layout'}</button><button type="button" class="primary-btn" data-action="open-table-form">+ Add table</button></span>`
     : '';
 
-  return `${pageHeader('Front of house', 'Table management', 'Manage the client’s seating layout and see availability derived from reservations and walk-ins.', headerActions)}<div class="table-management-summary"><div class="table-summary-card"><small>All tables</small><strong>${tables.length}</strong></div><div class="table-summary-card"><small>Total seats</small><strong>${totalSeats}</strong></div><div class="table-summary-card status-good"><small>Available</small><strong>${counts.Available}</strong></div><div class="table-summary-card status-low"><small>Reserved later</small><strong>${counts['Reserved Later']}</strong></div><div class="table-summary-card status-out"><small>Reserved active</small><strong>${counts['Reserved Active']}</strong></div><div class="table-summary-card status-out"><small>Occupied</small><strong>${counts.Occupied}</strong></div><div class="table-summary-card status-out"><small>Needs cleaning</small><strong>${counts['Needs cleaning']}</strong></div></div><section class="panel table-management-panel"><div class="table-management-toolbar"><label>Date<input type="date" min="${today()}" value="${esc(date)}" data-table-date></label><label>Status<select data-table-status>${statusOptions}</select></label><label>Capacity<select data-table-capacity>${capacityOptions}</select></label><label>Table type<select data-table-type>${typeOptions}</select></label><label>Area<select data-table-area>${areaOptions}</select></label><label class="table-management-search">Search<input id="tableManagementSearch" type="search" value="${esc(state.tableManagementQuery)}" placeholder="Table or guest" aria-label="Search tables or guests"></label></div><p class="table-management-note">Availability is derived from reservations and walk-ins. Reserved Later tables may be used only when a standard two-hour walk-in ends by the reservation time. Reserved Active tables are protected from new seating; a seated party remains Occupied until completion.</p>${cards}</section>`;
+  return `${pageHeader('Front of house', 'Table management', 'Manage the client’s seating layout and see availability derived from reservations and walk-ins.', headerActions)}<div class="table-management-summary"><div class="table-summary-card"><small>All tables</small><strong>${tables.length}</strong></div><div class="table-summary-card"><small>Total seats</small><strong>${totalSeats}</strong></div><div class="table-summary-card ${counts.Available ? 'status-good' : ''}"><small>Available</small><strong>${counts.Available}</strong></div><div class="table-summary-card ${counts['Reserved Later'] ? 'status-low' : ''}"><small>Reserved later</small><strong>${counts['Reserved Later']}</strong></div><div class="table-summary-card ${counts['Reserved Active'] ? 'status-out' : ''}"><small>Reserved active</small><strong>${counts['Reserved Active']}</strong></div><div class="table-summary-card ${counts.Occupied ? 'status-out' : ''}"><small>Occupied</small><strong>${counts.Occupied}</strong></div><div class="table-summary-card ${counts['Needs cleaning'] ? 'status-out' : ''}"><small>Needs cleaning</small><strong>${counts['Needs cleaning']}</strong></div></div><section class="panel table-management-panel"><div class="table-management-toolbar"><label>Date<input type="date" min="${today()}" value="${esc(date)}" data-table-date></label><label>Status<select data-table-status>${statusOptions}</select></label><label>Capacity<select data-table-capacity>${capacityOptions}</select></label><label>Table type<select data-table-type>${typeOptions}</select></label><label>Area<select data-table-area>${areaOptions}</select></label><label class="table-management-search">Search<input id="tableManagementSearch" type="search" value="${esc(state.tableManagementQuery)}" placeholder="Table or guest" aria-label="Search tables or guests"></label></div><p class="table-management-note">Availability is derived from reservations and walk-ins. Reserved Later tables may be used only when a standard two-hour walk-in ends by the reservation time. Reserved Active tables are protected from new seating; a seated party remains Occupied until completion.</p>${cards}</section>`;
 }
 async function markTableAvailable(table, button) {
   if (!['Administrator', 'Manager', 'Receptionist'].includes(state.role)) {
@@ -13297,6 +13394,12 @@ function render({ preserveReportCharts = false } = {}) {
     } else {
       app.innerHTML = pageMarkup;
     }
+    app.querySelectorAll('[data-waste-disclosure]').forEach(details => {
+      details.addEventListener('toggle', () => {
+        if (details.dataset.wasteDisclosure === 'filters') state.wasteFiltersExpanded = details.open;
+        if (details.dataset.wasteDisclosure === 'insights') state.wasteInsightsExpanded = details.open;
+      });
+    });
     app.querySelectorAll('[data-action="resolve-stale-booking"]').forEach(button => {
       button.addEventListener('click', event => {
         event.preventDefault();
@@ -13341,7 +13444,17 @@ function render({ preserveReportCharts = false } = {}) {
   normaliseRenderedStatuses();
   if (state.view === 'ingredients') {
     const toolbar = document.querySelector('.catalog-toolbar');
-    if (toolbar && !toolbar.querySelector('[data-action="clear-filters"]')) toolbar.insertAdjacentHTML('beforeend', '<button class="ghost-btn clear-filters" data-action="clear-filters">Clear filters</button>');
+    const hasIngredientFilters = Boolean(String(state.query || '').trim())
+      || state.ingredientStatus !== 'All'
+      || state.ingredientExpiryFilter
+      || state.ingredientCategory !== 'All'
+      || state.ingredientUnit !== 'All';
+    const clearFiltersButton = toolbar?.querySelector('[data-action="clear-filters"]');
+    if (toolbar && hasIngredientFilters && !clearFiltersButton) {
+      toolbar.insertAdjacentHTML('beforeend', '<button class="ghost-btn clear-filters" data-action="clear-filters">Clear filters</button>');
+    } else if (!hasIngredientFilters) {
+      clearFiltersButton?.remove();
+    }
   }
 }
 window.setInterval(() => {
@@ -14163,8 +14276,17 @@ document.addEventListener('click', async event => {
     }
     return;
   }
+  const wasteView = event.target.closest('[data-waste-view]')?.dataset.wasteView;
+  if (wasteView === 'ingredient' || wasteView === 'prepared') {
+    state.wasteView = wasteView;
+    state.tablePages[wasteView === 'ingredient' ? 'waste' : 'preparedWaste'] = 1;
+    render();
+    return;
+  }
   const action = event.target.closest('[data-action]')?.dataset.action;
   if (action === 'apply-waste-filters') {
+    state.wasteFiltersExpanded = Boolean(document.querySelector('[data-waste-disclosure="filters"]')?.open);
+    state.wasteInsightsExpanded = Boolean(document.querySelector('[data-waste-disclosure="insights"]')?.open);
     const filterValues = Object.fromEntries([...document.querySelectorAll('[data-waste-filter]')].map(control => [control.dataset.wasteFilter, control.value]));
     if (filterValues.from && filterValues.to && filterValues.from > filterValues.to) return toast('The start date must be before or the same as the end date.', 'error');
     if (filterValues.timeFrom && filterValues.timeTo && filterValues.timeFrom > filterValues.timeTo) return toast('The start time must be before or the same as the end time.', 'error');
