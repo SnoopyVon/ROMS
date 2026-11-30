@@ -45,9 +45,25 @@ Rooms use the `staff:<slug>` convention. An active Receptionist joins both `staf
 | `out-of-stock-alert` | Administrator, Manager, Inventory Clerk, Kitchen Staff |
 | `production-started`, `production-completed`, `production-delayed`, `production-target-reached`, `high-waste-alert` | Administrator, Manager, Kitchen Staff |
 | `pos-updated`, `shift-opened`, `shift-closed`, `bill-completed`, `large-sale-recorded`, `deposit-recorded` | Administrator, Manager, Cashier room (Receptionist role) |
+| `reservation-reminder` | Manager, Receptionist |
+| `inventory-expiring`, `inventory-expired`, `low-stock-reminder` | Manager, Inventory Clerk |
+| `shift-overdue`, `shift-requires-attention` | Manager, Receptionist |
+| `production-delay-alert`, `production-target-warning`, `waste-warning`, `high-waste-pattern` | Manager, Kitchen Staff |
 | `notification-created` | A verified persisted row in `notifications` or `pos_notifications`; only its target-role rooms |
 
 `supabase/059_business_event_engine.sql` adds the Phase 4 event engine without replacing the existing business workflows. PostgreSQL `AFTER` triggers create event notifications in the same transaction as the successful business write; a rollback also removes the event. Production delay checks run every five minutes through `pg_cron`. Durable business-event records stay in the existing `notifications` table and are shown in both the Notification Center and Activity Log for the targeted roles; no business-row snapshots are copied into `audit_logs`.
+
+`supabase/060_operational_automation.sql` adds Phase 5 scheduled monitoring in PostgreSQL using the existing `pg_cron` extension and `notifications` table. A single job runs every 15 minutes, evaluates operational state without requiring a staff session, and inserts durable, role-targeted notifications with stable deduplication keys. It does not update reservation, inventory, POS, production, or waste business records or change their existing calculations. Per-condition cooldown keys suppress repeats; resolved inventory, shift, and production conditions are cleared while their notification history remains.
+
+The scheduled checks use existing source-of-truth data and these explicit windows:
+
+- Reservations receive separate reminders for tomorrow, today, and the two hours before start, while still Pending or Confirmed.
+- Inventory batches with remaining stock are alerted at three days, one day, and after the expiration date. Stock at or below an ingredient minimum gets one reminder per Manila business date.
+- Open cashier shifts alert after the existing Administrator-configured maximum shift duration (12 hours initially) and again when still open on a later Manila business date.
+- Cooking batches receive an early warning at half the existing production-delay threshold. Missed-target checks compare Ready covers with the stored prep target for the prior service date; no target is inferred for recipes without a production batch.
+- Waste warnings use entry counts (never add ingredient units to prepared portions): the existing daily count threshold, seven times that threshold across the rolling seven business dates, and repeated identical reason labels (three or more entries in that window).
+
+This is distinct from realtime events: business triggers and Supabase Realtime respond to committed user/database changes; the scheduled monitor polls persisted state on a timer and can create a notification when nobody is using the UI. PostgreSQL remains the source of truth. PostgreSQL stores the notification, Supabase Realtime makes the insert visible to an online target-role client, and that client forwards only the verified event name and IDs to the existing Socket.IO role rooms. If no target-role client is connected, the notification remains in history and is visible on the next dashboard load.
 
 The event rules use existing ROMS values and transitions:
 
@@ -67,6 +83,7 @@ Database-generated business notifications are observed through Supabase Realtime
 | `reservation-approved`, `reservation-rejected`, `reservation-cancelled`, `reservation-completed` | Reservation status transitions committed in PostgreSQL | Reservations and table availability |
 | `inventory-updated` | Inventory receiving, inventory/physical-count saves, ingredient waste, and production batch start | Inventory balances, transactions, batches, and permitted alerts |
 | `low-stock-alert`, `out-of-stock-alert` | Ingredient balance crosses its minimum or reaches zero | Permitted inventory balances and notification history |
+| Phase 5 reservation, expiry, low-stock, shift, production, and waste events | 15-minute PostgreSQL automation job | Role-authorized collections and notification history |
 | `pos-updated` | POS bill, walk-in, shift, cash movement, deposit, and approval operations | Relevant POS, reservation, and shift data |
 | `shift-opened`, `shift-closed`, `bill-completed`, `large-sale-recorded` | Successful POS status transitions in PostgreSQL | Relevant bill and shift data |
 | `production-started`, `production-completed`, `production-delayed`, `production-target-reached` | Production batch transitions and scheduled delay check | Production board and permitted notification history |
@@ -93,6 +110,7 @@ Supabase remains responsible for:
 - Reporting data
 - Public reservation package and status functions
 - Existing business records and audit logs
+- PostgreSQL scheduled automation through `pg_cron`
 
 ## Reservation Event Flow
 
@@ -150,5 +168,7 @@ Successful PostgreSQL business transaction
 Role-based rooms keep irrelevant changes off unrelated staff sockets and make event access auditable. Room membership is not trusted from the browser: Supabase validates the session and Active profile, and the server maps the verified role to its allowed rooms. A business-event signal must refer to a committed notification row with the matching event type and exact target-role list. The receptionist is placed into the cashier room because ROMS currently has no separate Cashier role.
 
 PostgreSQL generates meaningful operational events only as part of successful transactions and stores them in the existing notification and activity-history mechanisms. Node.js and Express remain the controlled entry point for public operations and server-side protection. Socket.IO provides low-latency delivery, while Supabase and PostgreSQL remain the database and source of truth. Clients reload authoritative records through Supabase; Supabase Realtime remains in place for its existing subscriptions.
+
+Phase 5 scheduled automation is database-owned rather than an Express timer: this avoids duplicate workers when the Node service restarts or scales, and it can inspect rows under the same database semantics as the existing Phase 4 `pg_cron` job. Automation inserts are transactional PostgreSQL writes. Supabase Realtime transports those committed notification inserts to connected browsers; Socket.IO continues to provide authenticated, role-targeted UI signals, not durable storage or business calculations.
 
 This avoids duplicating ROMS business logic in a second backend. The custom layer handles validation and event distribution, while Supabase continues to enforce authentication, RLS, database constraints, and primary data storage.

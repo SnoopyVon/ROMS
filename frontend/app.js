@@ -1400,15 +1400,25 @@ const businessEventPresentation = Object.freeze({
   'reservation-rejected': { title: 'Reservation Rejected', category: 'reservation', view: 'reservations', label: 'Review reservation', icon: 'calendar' },
   'reservation-cancelled': { title: 'Reservation Cancelled', category: 'reservation', view: 'reservations', label: 'Review reservation', icon: 'calendar' },
   'reservation-completed': { title: 'Reservation Completed', category: 'reservation', view: 'reservations', label: 'Review reservation', icon: 'calendar' },
+  'reservation-reminder': { title: 'Reservation Reminder', category: 'reservation', view: 'reservations', label: 'Review reservations', icon: 'calendar' },
+  'inventory-expiring': { title: 'Inventory Expiring', category: 'expiry', view: 'ingredients', label: 'Review inventory', icon: 'alert' },
+  'inventory-expired': { title: 'Inventory Expired', category: 'expiry', view: 'ingredients', label: 'Review inventory', icon: 'alert' },
+  'low-stock-reminder': { title: 'Low Stock Reminder', category: 'stock', view: 'receiving', label: 'Review stock', icon: 'package' },
   'production-started': { title: 'Production Started', category: 'production', view: 'production', label: 'Open production', icon: 'package' },
   'production-completed': { title: 'Production Completed', category: 'production', view: 'production', label: 'Open production', icon: 'package' },
   'production-delayed': { title: 'Production Delayed', category: 'production', view: 'production', label: 'Review production', icon: 'alert' },
+  'production-delay-alert': { title: 'Production Delay Warning', category: 'production', view: 'production', label: 'Review production', icon: 'alert' },
   'production-target-reached': { title: 'Production Target Reached', category: 'production', view: 'production', label: 'Open production', icon: 'package' },
+  'production-target-warning': { title: 'Production Target Missed', category: 'production', view: 'production', label: 'Review production', icon: 'alert' },
   'shift-opened': { title: 'Shift Opened', category: 'operations', view: 'shifts', label: 'Review shifts', icon: 'alert' },
   'shift-closed': { title: 'Shift Closed', category: 'operations', view: 'shifts', label: 'Review shifts', icon: 'alert' },
+  'shift-overdue': { title: 'Shift Overdue', category: 'operations', view: 'shifts', label: 'Review shifts', icon: 'alert' },
+  'shift-requires-attention': { title: 'Shift Requires Attention', category: 'operations', view: 'shifts', label: 'Review shifts', icon: 'alert' },
   'bill-completed': { title: 'Bill Completed', category: 'operations', view: 'cashier', label: 'Open cashier', icon: 'alert' },
   'large-sale-recorded': { title: 'Large Sale Recorded', category: 'operations', view: 'cashier', label: 'Open cashier', icon: 'alert' },
-  'high-waste-alert': { title: 'High Waste Alert', category: 'waste', view: 'waste', label: 'Review waste', icon: 'alert' }
+  'high-waste-alert': { title: 'High Waste Alert', category: 'waste', view: 'waste', label: 'Review waste', icon: 'alert' },
+  'waste-warning': { title: 'Waste Warning', category: 'waste', view: 'waste', label: 'Review waste', icon: 'alert' },
+  'high-waste-pattern': { title: 'Repeated Waste Pattern', category: 'waste', view: 'waste', label: 'Review waste', icon: 'alert' }
 });
 
 function notificationCenterItems() {
@@ -13426,11 +13436,15 @@ function showRealtimeOperationalToast(eventName, payload) {
     'reservation-rejected': 'Reservation rejected',
     'reservation-cancelled': 'Reservation cancelled',
     'reservation-completed': 'Reservation completed',
+    'reservation-reminder': 'Reservation reminder',
     'inventory-updated': eventType === 'production-consumed'
       ? 'Production started · inventory updated'
       : 'Inventory updated',
     'low-stock-alert': 'Low Stock Alert',
     'out-of-stock-alert': 'Out of Stock Alert',
+    'inventory-expiring': 'Inventory expiring',
+    'inventory-expired': 'Expired inventory',
+    'low-stock-reminder': 'Low stock reminder',
     'pos-updated': eventType === 'bill-closed' ? 'Bill closed'
       : eventType === 'shift-opened' ? 'Shift opened'
         : eventType === 'shift-closed' ? 'Shift closed'
@@ -13438,13 +13452,19 @@ function showRealtimeOperationalToast(eventName, payload) {
             : 'POS updated',
     'shift-opened': 'Shift opened',
     'shift-closed': 'Shift closed',
+    'shift-overdue': 'Shift overdue',
+    'shift-requires-attention': 'Shift requires attention',
     'bill-completed': 'Bill completed',
     'large-sale-recorded': 'Large sale recorded',
     'production-started': 'Production started',
     'production-completed': 'Production completed',
     'production-delayed': 'Production delayed',
+    'production-delay-alert': 'Production delay warning',
     'production-target-reached': 'Production target reached',
+    'production-target-warning': 'Production target missed',
     'high-waste-alert': 'High waste alert',
+    'waste-warning': 'Waste warning',
+    'high-waste-pattern': 'Repeated waste pattern',
     'deposit-recorded': 'Deposit recorded',
     'notification-created': 'New notification'
   };
@@ -13462,15 +13482,25 @@ const businessEventFamily = Object.freeze({
   'reservation-rejected': 'reservations',
   'reservation-cancelled': 'reservations',
   'reservation-completed': 'reservations',
+  'reservation-reminder': 'reservations',
+  'inventory-expiring': 'inventory',
+  'inventory-expired': 'inventory',
+  'low-stock-reminder': 'inventory',
   'production-started': 'production',
   'production-completed': 'production',
   'production-delayed': 'production',
+  'production-delay-alert': 'production',
   'production-target-reached': 'production',
+  'production-target-warning': 'production',
   'shift-opened': 'pos',
   'shift-closed': 'pos',
+  'shift-overdue': 'pos',
+  'shift-requires-attention': 'pos',
   'bill-completed': 'pos',
   'large-sale-recorded': 'pos',
-  'high-waste-alert': 'waste'
+  'high-waste-alert': 'waste',
+  'waste-warning': 'waste',
+  'high-waste-pattern': 'waste'
 });
 const businessEventCollectionsByRole = Object.freeze({
   Administrator: {

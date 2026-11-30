@@ -8,7 +8,7 @@
   "scripts": {
     "start": "node server/index.js",
     "dev": "node --watch server/index.js",
-    "test": "node --test app-error.test.js business-logic.test.js supabase-config.test.js server/app.test.js"
+    "test": "node --test app-error.test.js business-logic.test.js supabase-config.test.js server/app.test.js server/realtime.test.js"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.119.2",

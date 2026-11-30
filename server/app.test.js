@@ -344,7 +344,17 @@ test('role mapping and event room matrix match the ROMS role model', () => {
     'shift-closed': ['Administrator', 'Manager', 'Receptionist'],
     'bill-completed': ['Administrator', 'Manager', 'Receptionist'],
     'large-sale-recorded': ['Administrator', 'Manager', 'Receptionist'],
-    'high-waste-alert': ['Administrator', 'Manager', 'Chef / Kitchen Staff']
+    'high-waste-alert': ['Administrator', 'Manager', 'Chef / Kitchen Staff'],
+    'reservation-reminder': ['Manager', 'Receptionist'],
+    'inventory-expiring': ['Manager', 'Inventory Clerk'],
+    'inventory-expired': ['Manager', 'Inventory Clerk'],
+    'low-stock-reminder': ['Manager', 'Inventory Clerk'],
+    'shift-overdue': ['Manager', 'Receptionist'],
+    'shift-requires-attention': ['Manager', 'Receptionist'],
+    'production-delay-alert': ['Manager', 'Chef / Kitchen Staff'],
+    'production-target-warning': ['Manager', 'Chef / Kitchen Staff'],
+    'waste-warning': ['Manager', 'Chef / Kitchen Staff'],
+    'high-waste-pattern': ['Manager', 'Chef / Kitchen Staff']
   };
   assert.deepEqual(BUSINESS_EVENT_ROLES, expectedRolesByEvent);
 });

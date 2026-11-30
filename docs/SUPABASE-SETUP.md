@@ -109,6 +109,37 @@ Run [`059_business_event_engine_acceptance.sql`](../supabase/059_business_event_
 
 To disable event generation, run [`059_business_event_engine_rollback.sql`](../supabase/059_business_event_engine_rollback.sql). It removes the event triggers and scheduled job but intentionally retains threshold values, notification/activity history, the notification type constraint, and the shared `pg_cron` extension so no recorded data is lost.
 
+## Phase 5 operational automation
+
+After migration 059 and the inventory batches, reservations, POS shifts, production batches, and prepared-food waste tables are installed, back up the project and apply [`060_operational_automation.sql`](../supabase/060_operational_automation.sql) as the database owner. It adds one `pg_cron` job that invokes PostgreSQL checks every 15 minutes. It uses existing source tables and `notifications`; it does not change stock math, reservation transitions, POS or revenue calculations, production writes, or waste quantities.
+
+The monitor creates these persistent, role-routed events:
+
+- `reservation-reminder`: once for each reservation/date stage (tomorrow, today, and within two hours), for Pending or Confirmed reservations; Manager and Receptionist.
+- `inventory-expiring` / `inventory-expired`: batches with remaining stock at three days, one day, or after the expiration date; Manager and Inventory Clerk.
+- `low-stock-reminder`: once per ingredient per Manila business date while stock is at or below its configured minimum, including zero; Manager and Inventory Clerk.
+- `shift-overdue` / `shift-requires-attention`: an open shift beyond the existing Administrator-configured maximum shift duration (12 hours initially) and an open shift that crosses a Manila business date; Manager and Receptionist. Alerts resolve when the shift closes.
+- `production-delay-alert`: an early warning at half the existing production-delay threshold; Manager and Chef / Kitchen Staff. The Phase 4 `production-delayed` event remains unchanged.
+- `production-target-warning`: prior service-date Ready covers below the stored prep target; Manager and Chef / Kitchen Staff. This only evaluates a recipe/day with at least one production batch because ROMS has no target-time schedule for a day with no batch.
+- `waste-warning`: daily entries at the existing daily threshold and rolling seven-day entries at seven times that threshold; `high-waste-pattern`: three or more entries with the same reason in the rolling seven business dates. Counts combine entries, not quantities. Both go to Manager and Chef / Kitchen Staff.
+
+Stable event-specific deduplication keys provide cooldowns (daily for stock, per reservation stage/date, per batch/shift, and per waste day/week/category). Inventory, shift, and production warnings resolve when their underlying condition clears; rows remain in notification history. Scheduled event inserts use the same verified Supabase Realtime → Socket.IO path as existing business events. A connected client with a target role forwards the event; if no matching client is online, the stored notification is delivered to the dashboard on its next load.
+
+Run [`060_operational_automation_acceptance.sql`](../supabase/060_operational_automation_acceptance.sql) as the database owner in staging. It creates temporary operational fixtures, verifies every automation and target role, then rolls the transaction back. A production recipe is required for its production fixture. After migration, inspect recent job outcomes with:
+
+```sql
+select jobid, status, return_message, start_time
+from cron.job_run_details
+where jobid in (
+  select jobid from cron.job
+  where jobname = 'costtrack-operational-automations'
+)
+order by start_time desc
+limit 20;
+```
+
+For manual disablement while retaining notification history and event types, run [`060_operational_automation_rollback.sql`](../supabase/060_operational_automation_rollback.sql). It removes the Phase 5 cron job and monitor functions without deleting saved notifications or changing the Phase 4 event engine.
+
 ## Phase 12 buffet recipe costs and production snapshots
 
 After migration 021, back up the project and apply [`022_buffet_recipe_cost_snapshots.sql`](../supabase/022_buffet_recipe_cost_snapshots.sql) as the database owner before deploying the matching browser files. It retains the legacy recipe price column but removes price/margin from recipe editing and reporting, adds recipe active state, and records the total production cost on each new production log. Existing recipe and production rows are not rewritten. Inactive recipes cannot be selected for new batches, while their existing production history remains available.
