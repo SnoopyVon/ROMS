@@ -34,9 +34,21 @@ let realtimeConnected = false;
 let realtimeNeedsResync = false;
 let realtimeConfigPromise = null;
 let realtimeRequestedKey = '';
+const realtimeToastTimes = new Map();
+let shiftSocketRefreshTimer = null;
+let billSocketRefreshTimer = null;
 let reservationCalendar = null;
 let lastSavedAt = null;
 const recentLocalChanges = new Set();
+const realtimeDashboardComponents = Object.freeze({
+  inventory: [
+    'metrics', 'inventory-alerts', 'inventory-health', 'inventory-expiry',
+    'inventory-activity', 'inventory-value'
+  ],
+  reservations: ['metrics', 'front-of-house', 'reservation-summary'],
+  pos: ['metrics', 'front-of-house', 'reservation-summary'],
+  production: ['metrics']
+});
 const collectionState = Object.fromEntries(KEYS.map(key => [key, []]));
 state.ingredientStatus = 'All';
 state.ingredientExpiryFilter = false;
@@ -215,7 +227,10 @@ const pricingCollections = new Set([
 ]);
 const editablePosSettingKeys = Object.freeze([
   'pos_max_shift_hours', 'pos_extra_pax_rate', 'pos_service_charge_mode',
-  'pos_service_charge_percent', 'pos_service_charge_per_head'
+  'pos_service_charge_percent', 'pos_service_charge_per_head',
+  'business_event_large_sale_threshold',
+  'business_event_daily_waste_count_threshold',
+  'business_event_production_delay_minutes'
 ]);
 const app = document.querySelector('#app');
 const money = value => `₱${Number(value || 0).toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -663,17 +678,29 @@ function realtimeCollectionsForView() {
   };
   if (state.view === 'dashboard') {
     const dashboardTables = {
-      Receptionist: ['reservations', 'restaurant_tables'],
+      Receptionist: [
+        'reservations', 'restaurant_tables', 'pos_shifts', 'pos_bills',
+        'pos_bill_lines', 'pos_bill_payments', 'pos_reservation_deposits'
+      ],
       'Inventory Clerk': ['ingredients', 'inventory_transactions'],
-      'Chef / Kitchen Staff': ['ingredients', 'inventory_batches', 'recipes', 'production_logs', 'prepared_food_waste_logs', 'waste_logs', 'reservations'],
-      default: ['ingredients', 'recipes', 'production_logs', 'waste_logs', 'reservations', 'restaurant_tables', 'pos_bills', 'buffet_rates']
+      'Chef / Kitchen Staff': ['ingredients', 'inventory_batches', 'recipes', 'production_logs', 'production_batches', 'prepared_food_waste_logs', 'waste_logs', 'reservations'],
+      default: [
+        'ingredients', 'recipes', 'production_logs', 'production_batches',
+        'waste_logs', 'prepared_food_waste_logs', 'reservations', 'restaurant_tables',
+        'pos_shifts', 'pos_bills', 'pos_bill_lines', 'pos_bill_payments', 'buffet_rates'
+      ]
     };
     return [...new Set([
       ...(dashboardTables[state.role] || dashboardTables.default),
       ...(alertTablesByRole[state.role] || [])
     ])];
   }
-  if (state.view === 'reports') return common.reports;
+  if (state.view === 'reports') {
+    return [...new Set([
+      ...common.reports,
+      ...(alertTablesByRole[state.role] || [])
+    ])];
+  }
   return [...new Set([...(common[state.view] || []), ...(alertTablesByRole[state.role] || [])])];
 }
 function realtimeTablesForRole(tables) {
@@ -737,7 +764,7 @@ async function refetchCollection(collection) {
   persistCollection(collection, records);
   return records;
 }
-async function refreshSavedCollections(collections) {
+async function refreshSavedCollections(collections, { renderUI = true, liveComponents = [] } = {}) {
   let timeoutId;
   const pending = Promise.all(collections.map(collection => window.supabaseRecord.load(collection)));
   const timeout = new Promise((resolve, reject) => {
@@ -758,7 +785,70 @@ async function refreshSavedCollections(collections) {
   }
   invalidateReportData(collections);
   setPostSaveSyncState();
-  render();
+  if (renderUI) render();
+  else {
+    refreshLiveDashboardComponents(liveComponents);
+    if (collections.some(collection => ['notifications', 'posNotifications'].includes(collection))) {
+      refreshLiveNotificationUI();
+    } else updateLiveNavigationBadges();
+  }
+  return true;
+}
+function refreshLiveDashboardComponents(components) {
+  updateLiveNavigationBadges();
+  if (state.view !== 'dashboard' || !components.length) return;
+  const template = document.createElement('template');
+  template.innerHTML = roleDashboard();
+  components.forEach(component => {
+    const current = document.querySelector(`#app [data-live-dashboard="${component}"]`);
+    const next = template.content.querySelector(`[data-live-dashboard="${component}"]`);
+    if (component === 'revenue-error') {
+      if (current && !next) current.remove();
+      else if (!current && next) {
+        const replacement = next.cloneNode(true);
+        document.querySelector('#app [data-live-dashboard="metrics"]')?.before(replacement);
+        normaliseRenderedStatuses(replacement);
+      }
+      return;
+    }
+    if (!current || !next) return;
+    const replacement = next.cloneNode(true);
+    current.replaceWith(replacement);
+    normaliseRenderedStatuses(replacement);
+  });
+  if (components.includes('metrics') && canAccessRevenue() && !revenueDashboardData && !revenueDashboardLoading) {
+    void loadRevenueDashboard(false, { renderUI: false });
+  }
+}
+function updateLiveNavigationBadges() {
+  const counts = {
+    reservations: all('reservations').filter(item => item.status === 'Pending').length,
+    inventory: lowStock().length,
+    notifications: activeNotifications().filter(item => !item.isRead).length
+  };
+  document.querySelectorAll('[data-live-badge]').forEach(badge => {
+    const key = badge.dataset.liveBadge;
+    const count = counts[key] || 0;
+    const formattedCount = key === 'notifications' ? (count > 99 ? '99+' : count > 0 ? String(count) : '')
+      : count > 9 ? '9+' : count > 0 ? String(count) : '';
+    const description = key === 'reservations' ? `${count} pending reservations across all dates`
+      : key === 'inventory' ? `${count} low-stock ingredients`
+        : `${count} unread notifications`;
+    badge.textContent = formattedCount;
+    badge.hidden = count === 0;
+    badge.title = description;
+    badge.setAttribute('aria-label', description);
+  });
+}
+function refreshLiveNotificationUI() {
+  const wasOpen = Boolean(document.querySelector('[data-popover-panel="notifications"]:not([hidden])'));
+  const triggerFocused = document.activeElement?.matches('[data-popover-trigger="notifications"]');
+  if (wasOpen) rerenderNotificationPopover(true);
+  else {
+    renderNotificationChrome();
+    if (triggerFocused) document.querySelector('[data-popover-trigger="notifications"]')?.focus({ preventScroll: true });
+  }
+  updateLiveNavigationBadges();
 }
 function showSaveRefreshWarning(collections, error) {
   console.error('The save completed, but its list refresh failed.', error);
@@ -860,18 +950,89 @@ async function refreshPosCollections() {
   setPostSaveSyncState();
   render();
 }
+function dashboardComponentsForTable(table) {
+  const inventoryTables = new Set([
+    'ingredients', 'inventory_batches', 'inventory_transactions', 'physical_counts',
+    'production_logs', 'waste_logs', 'prepared_food_waste_logs', 'recipes'
+  ]);
+  const reservationTables = new Set(['reservations', 'restaurant_tables']);
+  const posTables = new Set([
+    'pos_shifts', 'pos_cash_movements', 'pos_bills', 'pos_bill_lines',
+    'pos_bill_payments', 'pos_reservation_deposits', 'pos_bill_approvals'
+  ]);
+  return [
+    ...(inventoryTables.has(table) ? realtimeDashboardComponents.inventory : []),
+    ...(reservationTables.has(table) ? realtimeDashboardComponents.reservations : []),
+    ...(posTables.has(table) ? realtimeDashboardComponents.pos : []),
+    ...(table === 'production_batches' ? realtimeDashboardComponents.production : [])
+  ];
+}
+function refreshShiftFromSocket(payload) {
+  if (shiftSocketRefreshTimer) window.clearTimeout(shiftSocketRefreshTimer);
+  shiftSocketRefreshTimer = window.setTimeout(async () => {
+    shiftSocketRefreshTimer = null;
+    if (!state.user || !supabaseSyncEnabled) return;
+    try {
+      const shiftId = typeof payload?.entityId === 'string' ? payload.entityId : '';
+      const shift = shiftId ? await window.supabaseRecord.loadRecord('shifts', shiftId) : null;
+      if (shift) upsertLocalRecord('shifts', shift);
+      else persistCollection('shifts', await window.supabaseRecord.load('shifts'));
+      invalidateReportData(['shifts']);
+      if (document.querySelector('#modalRoot')?.firstElementChild) return;
+      if (['cashier', 'shifts'].includes(state.view)) renderWithNotificationPopover();
+      else if (state.view === 'dashboard') refreshLiveDashboardComponents(realtimeDashboardComponents.pos);
+      else updateLiveNavigationBadges();
+    } catch (error) {
+      realtimeNeedsResync = true;
+      console.error('Socket.IO shift event could not refresh Supabase shift data.', error);
+      setSyncState(navigator.onLine ? 'reconnecting' : 'offline', error.message);
+      toast('Live shift status could not be refreshed.', 'error');
+    }
+  }, realtimeConnected ? 450 : 0);
+}
+function refreshBillFromSocket(payload) {
+  if (billSocketRefreshTimer) window.clearTimeout(billSocketRefreshTimer);
+  billSocketRefreshTimer = window.setTimeout(() => {
+    billSocketRefreshTimer = null;
+    const billId = typeof payload?.entityId === 'string' ? payload.entityId : '';
+    refreshRealtimeCollection('pos_bills', {
+      eventType: 'UPDATE',
+      new: billId ? { id: billId } : null
+    }).catch(error => {
+      realtimeNeedsResync = true;
+      console.error('Socket.IO bill event could not refresh Supabase bill data.', error);
+      setSyncState(navigator.onLine ? 'reconnecting' : 'offline', error.message);
+      toast('Live bill status could not be refreshed.', 'error');
+    });
+  }, realtimeConnected ? 450 : 0);
+}
 async function refreshRealtimeCollection(table, payload) {
   if (table === 'production_batches') {
-    await loadProductionBoard(true);
-    if (state.productionHistoryOpen) await loadProductionHistory(true);
+    const partialUpdate = ['dashboard', 'production'].includes(state.view);
+    if (payload?.old?.status === 'Cooking' && payload?.new?.status === 'Ready') {
+      showRealtimeOperationalMessage('production-ready', 'Production completed');
+    }
+    await loadProductionBoard(true, { renderUI: !partialUpdate });
+    if (state.productionHistoryOpen) await loadProductionHistory(true, { renderUI: !partialUpdate });
+    if (state.view === 'production') refreshLiveProductionBoard();
+    else if (state.view === 'dashboard') refreshLiveDashboardComponents(realtimeDashboardComponents.production);
     return;
   }
   if (table === 'notification_read_states') {
     const changed = payload?.new || payload?.old;
     if (!state.user || changed?.target_role !== state.role) return;
     state.notificationReadKeys = await window.supabaseRecord.notificationReadKeys();
-    renderWithNotificationPopover();
+    if (state.view === 'notifications') render();
+    else refreshLiveNotificationUI();
     return;
+  }
+  if (table === 'pos_shifts' && shiftSocketRefreshTimer) {
+    window.clearTimeout(shiftSocketRefreshTimer);
+    shiftSocketRefreshTimer = null;
+  }
+  if (table === 'pos_bills' && billSocketRefreshTimer) {
+    window.clearTimeout(billSocketRefreshTimer);
+    billSocketRefreshTimer = null;
   }
   if (state.focusPageAfterNavigation) {
     document.querySelector('#pageCrumb')?.focus({ preventScroll: true });
@@ -915,6 +1076,17 @@ async function refreshRealtimeCollection(table, payload) {
     return;
   }
   if (['ingredients', 'inventory_batches', 'notifications', 'audit_logs', 'reservations', 'restaurant_tables', 'revenue_records', 'production_logs', 'waste_logs', 'prepared_food_waste_logs', 'inventory_transactions', 'physical_counts', 'recipes', 'buffet_rates', 'pos_shifts', 'pos_cash_movements', 'pos_bills', 'pos_bill_lines', 'pos_bill_payments', 'pos_reservation_deposits', 'pos_bill_approvals', 'pos_notifications'].includes(table)) {
+    if (state.view === 'dashboard') {
+      const components = dashboardComponentsForTable(table);
+      if (components.length) {
+        refreshLiveDashboardComponents(components);
+        return;
+      }
+      if (['notifications', 'pos_notifications'].includes(table)) {
+        refreshLiveNotificationUI();
+        return;
+      }
+    }
     renderWithNotificationPopover();
   }
 }
@@ -972,7 +1144,24 @@ async function applyRealtimeSubscriptions(key, tables) {
       );
       return;
     }
-    channel.on('postgres_changes', { event: '*', schema: 'public', table }, payload => scheduleRealtimeRefresh(table, payload));
+    channel.on('postgres_changes', { event: '*', schema: 'public', table }, payload => {
+      if (table === 'notifications' && payload?.eventType === 'INSERT') {
+        const type = String(payload.new?.type || '');
+        if (Object.hasOwn(businessEventPresentation, type)) {
+          window.romsRealtime?.publishChange(
+            type,
+            type,
+            payload.new?.reference_id || payload.new?.id,
+            payload.new?.id
+          );
+        } else {
+          window.romsRealtime?.publishChange('notification-created', 'created', undefined, payload.new?.id);
+        }
+      } else if (table === 'pos_notifications' && payload?.eventType === 'INSERT') {
+        window.romsRealtime?.publishChange('notification-created', 'created', undefined, payload.new?.id);
+      }
+      scheduleRealtimeRefresh(table, payload);
+    });
   });
   channel.subscribe(async status => {
     if (realtimeChannel !== channel) return;
@@ -1112,13 +1301,13 @@ function renderNavItem(view, icon, label, options = {}) {
   let badge = '';
   if (view === 'reservations') {
     const pending = all('reservations').filter(item => item.status === 'Pending').length;
-    if (pending) badge = `<b class="nav-badge" title="${pending} pending reservations across all dates" aria-label="${pending} pending reservations across all dates">${pending > 9 ? '9+' : pending}</b>`;
+    badge = `<b class="nav-badge" data-live-badge="reservations" title="${pending} pending reservations across all dates" aria-label="${pending} pending reservations across all dates" ${pending ? '' : 'hidden'}>${pending > 9 ? '9+' : pending}</b>`;
   } else if (view === 'ingredients') {
     const count = lowStock().length;
-    if (count) badge = `<b class="nav-badge" title="${count} low-stock ingredients" aria-label="${count} low-stock ingredients">${count > 9 ? '9+' : count}</b>`;
+    badge = `<b class="nav-badge" data-live-badge="inventory" title="${count} low-stock ingredients" aria-label="${count} low-stock ingredients" ${count ? '' : 'hidden'}>${count > 9 ? '9+' : count}</b>`;
   } else if (view === 'notifications') {
     const count = activeNotifications().filter(item => !item.isRead).length;
-    if (count) badge = `<b class="nav-badge" title="${count} unread notifications" aria-label="${count} unread notifications">${count > 99 ? '99+' : count}</b>`;
+    badge = `<b class="nav-badge" data-live-badge="notifications" title="${count} unread notifications" aria-label="${count} unread notifications" ${count ? '' : 'hidden'}>${count > 99 ? '99+' : count}</b>`;
   }
   return `<a class="nav-item ${options.single ? 'nav-single' : ''} ${active ? 'active' : ''}" href="#${view}" data-view="${view}" title="${esc(label)}" aria-label="${esc(label)}" ${active ? 'aria-current="page"' : ''} ${options.menuitem ? 'role="menuitem"' : ''}><span class="nav-icon">${shellIcon(icon)}</span><span class="nav-item-label">${esc(label)}</span>${badge}</a>`;
 }
@@ -1193,7 +1382,9 @@ function notificationCenterCategory(alert) {
   const type = String(alert.type || alert.title || '').toLowerCase();
   if (['reservation', 'unresolved'].includes(category) || type.includes('reservation') || type.includes('booking')) return 'Reservations';
   if (['stock', 'expiry', 'inventory'].includes(category) || type.includes('stock') || type.includes('inventory') || type.includes('product')) return 'Inventory';
-  if (category === 'pos' || type.includes('approval') || type.includes('bill') || type.includes('shift') || type.includes('discount')) {
+  if (['pos', 'production', 'waste'].includes(category)
+    || type.includes('approval') || type.includes('bill') || type.includes('shift')
+    || type.includes('discount') || type.includes('production') || type.includes('waste')) {
     if (type.includes('approval')) return 'Approvals';
     return 'Operations';
   }
@@ -1201,6 +1392,24 @@ function notificationCenterCategory(alert) {
   if (['system', 'warning', 'error'].includes(category) || type.includes('error') || type.includes('warning')) return 'System';
   return 'System';
 }
+
+const businessEventPresentation = Object.freeze({
+  'low-stock-alert': { title: 'Low Stock Alert', category: 'stock', view: 'receiving', label: 'Review stock', icon: 'package' },
+  'out-of-stock-alert': { title: 'Out of Stock Alert', category: 'operations', view: 'ingredients', label: 'Review stock', icon: 'package' },
+  'reservation-approved': { title: 'Reservation Approved', category: 'reservation', view: 'reservations', label: 'Review reservation', icon: 'calendar' },
+  'reservation-rejected': { title: 'Reservation Rejected', category: 'reservation', view: 'reservations', label: 'Review reservation', icon: 'calendar' },
+  'reservation-cancelled': { title: 'Reservation Cancelled', category: 'reservation', view: 'reservations', label: 'Review reservation', icon: 'calendar' },
+  'reservation-completed': { title: 'Reservation Completed', category: 'reservation', view: 'reservations', label: 'Review reservation', icon: 'calendar' },
+  'production-started': { title: 'Production Started', category: 'production', view: 'production', label: 'Open production', icon: 'package' },
+  'production-completed': { title: 'Production Completed', category: 'production', view: 'production', label: 'Open production', icon: 'package' },
+  'production-delayed': { title: 'Production Delayed', category: 'production', view: 'production', label: 'Review production', icon: 'alert' },
+  'production-target-reached': { title: 'Production Target Reached', category: 'production', view: 'production', label: 'Open production', icon: 'package' },
+  'shift-opened': { title: 'Shift Opened', category: 'operations', view: 'shifts', label: 'Review shifts', icon: 'alert' },
+  'shift-closed': { title: 'Shift Closed', category: 'operations', view: 'shifts', label: 'Review shifts', icon: 'alert' },
+  'bill-completed': { title: 'Bill Completed', category: 'operations', view: 'cashier', label: 'Open cashier', icon: 'alert' },
+  'large-sale-recorded': { title: 'Large Sale Recorded', category: 'operations', view: 'cashier', label: 'Open cashier', icon: 'alert' },
+  'high-waste-alert': { title: 'High Waste Alert', category: 'waste', view: 'waste', label: 'Review waste', icon: 'alert' }
+});
 
 function notificationCenterItems() {
   const alerts = new Map();
@@ -1293,25 +1502,43 @@ function notificationCenterPage() {
 
 function activityLogsPage() {
   const query = state.query.trim().toLowerCase();
-  const rows = all('auditLogs')
-    .filter(item => !query || `${item.action} ${item.tableName} ${item.recordId}`.toLowerCase().includes(query))
+  const businessEvents = all('notifications')
+    .filter(item => Object.hasOwn(businessEventPresentation, String(item.type || '')))
+    .map(item => ({
+      id: `business-event:${item.id}`,
+      tableName: `business_events.${item.type}`,
+      recordId: item.referenceId || item.id,
+      action: 'INSERT',
+      occurredAt: item.createdAt,
+      message: item.message
+    }));
+  const rows = [...all('auditLogs'), ...businessEvents]
+    .filter(item => !query || `${item.action} ${item.tableName} ${item.recordId} ${item.message || ''}`.toLowerCase().includes(query))
+    .sort((left, right) => String(right.occurredAt || '').localeCompare(String(left.occurredAt || '')))
     .map(item => {
-      const actionLabel = item.action === 'INSERT' ? 'Created'
+      const eventType = String(item.tableName || '').startsWith('business_events.')
+        ? String(item.tableName).slice('business_events.'.length)
+        : '';
+      const eventPresentation = businessEventPresentation[eventType];
+      const actionLabel = eventPresentation?.title || (item.action === 'INSERT' ? 'Created'
         : item.action === 'UPDATE' ? 'Updated'
         : item.action === 'DELETE' ? 'Deleted'
-        : item.action;
-      const tableLabel = String(item.tableName || '')
+        : item.action);
+      const tableLabel = eventPresentation ? 'Business Event' : String(item.tableName || '')
         .replace(/_/g, ' ')
         .replace(/\b\w/g, character => character.toUpperCase());
       const actionClass = item.action === 'DELETE' ? 'status-out'
-        : item.action === 'INSERT' ? 'status-good'
+        : item.action === 'INSERT' || eventPresentation ? 'status-good'
         : 'status-low';
-      return `<tr><td>${esc(formatOperationalDateTime(item.occurredAt))}</td><td><span class="status ${actionClass}">${esc(actionLabel)}</span></td><td>${esc(tableLabel)}</td><td>${esc(item.recordId || 'Unavailable')}</td></tr>`;
+      const recordLabel = eventPresentation && item.message
+        ? `${item.message} · ${item.recordId || 'Unavailable'}`
+        : item.recordId || 'Unavailable';
+      return `<tr><td>${esc(formatOperationalDateTime(item.occurredAt))}</td><td><span class="status ${actionClass}">${esc(actionLabel)}</span></td><td>${esc(tableLabel)}</td><td>${esc(recordLabel)}</td></tr>`;
     });
   return tablePage({
     eyebrow: 'My account',
     title: 'Activity Log',
-    subtitle: 'Review record changes made by your account. Only your own activity is shown.',
+    subtitle: 'Review your record changes and business events delivered to your role.',
     action: '<button type="button" class="ghost-btn" data-action="refresh-activity-logs">Refresh</button>',
     search: 'activity or record',
     tableId: 'activity-logs',
@@ -1323,6 +1550,7 @@ function activityLogsPage() {
 
 function generalNotificationAlert(item) {
   const type = String(item.type || '');
+  const businessEvent = businessEventPresentation[type];
   const referenceType = String(item.referenceType || '').toLowerCase();
   const referenceId = String(item.referenceId || '');
   const product = all('ingredients').find(record => record.id === referenceId);
@@ -1333,7 +1561,17 @@ function generalNotificationAlert(item) {
   let category = 'system';
   let detail = 'An update needs your attention.';
   let dedupeKey = `system:${item.id}`;
-  if (isStock) {
+  if (businessEvent) {
+    category = businessEvent.category;
+    detail = item.message || 'An operational event needs your attention.';
+    if (businessEvent.view) {
+      action = {
+        view: businessEvent.view,
+        label: businessEvent.label,
+        recordId: referenceId || undefined
+      };
+    }
+  } else if (isStock) {
     category = 'stock';
     dedupeKey = referenceId ? `stock:${referenceId}` : dedupeKey;
     detail = product
@@ -1361,10 +1599,10 @@ function generalNotificationAlert(item) {
     dedupeKey,
     category,
     type,
-    title: type,
+    title: businessEvent?.title || type,
     detail,
     severity: item.severity || (type === 'Expired' || type === 'Out of stock' ? 'critical' : 'warning'),
-    icon: type === 'New product request' ? 'package' : 'alert',
+    icon: businessEvent?.icon || (type === 'New product request' ? 'package' : 'alert'),
     createdAt: item.createdAt,
     targetRoles: item.targetRoles,
     isRead: item.isRead,
@@ -1375,15 +1613,20 @@ function generalNotificationAlert(item) {
 function activeNotifications() {
   const alerts = [];
   const inventoryRoles = ['Administrator', 'Manager', 'Inventory Clerk'];
+  const outOfStockRoles = [...inventoryRoles, 'Chef / Kitchen Staff'];
   const reservationRoles = ['Administrator', 'Manager', 'Receptionist'];
+  const activeStockEventExists = (type, ingredientId) => all('notifications').some(item =>
+    item.type === type && item.referenceId === ingredientId && !item.isResolved
+  );
   if (inventoryRoles.includes(state.role)) {
-    lowStock().forEach(item => alerts.push({
+    lowStock().filter(item => item.stock > 0
+      && !activeStockEventExists('low-stock-alert', item.id)).forEach(item => alerts.push({
       key: `stock:${item.id}`,
       dedupeKey: `stock:${item.id}`,
       category: 'stock',
-      title: item.stock <= 0 ? 'Out of stock' : 'Low stock',
+      title: 'Low stock',
       detail: `${item.name} · ${formatStockQuantity(item.stock)} ${item.unit || ''} on hand · minimum ${formatStockQuantity(item.minimum)}`,
-      severity: item.stock <= 0 ? 'critical' : 'warning',
+      severity: 'warning',
       icon: 'package',
       createdAt: item.updatedAt || null,
       action: { view: 'receiving', label: 'Receive stock' }
@@ -1405,6 +1648,20 @@ function activeNotifications() {
         action: { view: 'ingredients', label: 'Review lot', query: product?.name || '' }
       });
     });
+  }
+  if (outOfStockRoles.includes(state.role)) {
+    lowStock().filter(item => item.stock <= 0
+      && !activeStockEventExists('out-of-stock-alert', item.id)).forEach(item => alerts.push({
+      key: `stock:${item.id}`,
+      dedupeKey: `stock:${item.id}`,
+      category: 'stock',
+      title: 'Out of stock',
+      detail: `${item.name} · ${formatStockQuantity(item.stock)} ${item.unit || ''} on hand`,
+      severity: 'critical',
+      icon: 'package',
+      createdAt: item.updatedAt || null,
+      action: { view: 'ingredients', label: 'Review stock', recordId: item.id }
+    }));
   }
   all('notifications').filter(item => !item.isResolved).forEach(item => {
     alerts.push(generalNotificationAlert(item));
@@ -1526,7 +1783,7 @@ function rerenderNotificationPopover(keepOpen = false) {
     : activeElement?.hasAttribute('data-notification-view-all') ? 'view-all' : '';
   const wasOpen = keepOpen
     && Boolean(document.querySelector('[data-popover-panel="notifications"]:not([hidden])'));
-  renderShellChrome();
+  renderNotificationChrome();
   if (wasOpen) {
     const trigger = document.querySelector('[data-popover-trigger="notifications"]');
     if (trigger) {
@@ -1753,6 +2010,10 @@ function renderShellChrome() {
     period.title = 'Current month. Reports use a separate date range.';
     period.setAttribute('aria-label', `Current reporting month ${month}. Display only; reports use a separate date range.`);
   }
+}
+function renderNotificationChrome() {
+  const notificationRoot = document.querySelector('#notificationRoot');
+  if (notificationRoot) notificationRoot.innerHTML = renderNotifications();
 }
 function runCreateAction(actionId) {
   const action = createActions().find(item => item.id === actionId);
@@ -2192,14 +2453,14 @@ function roleDashboard() {
   const recipeCategories = [...new Set(activeRecipes.map(item => item.category))];
   const kitchenPanel = `<div class="panel"><div class="panel-header"><div><div class="panel-title">Kitchen activity</div><div class="panel-subtitle">Active recipes and production by category</div></div><button class="text-btn" data-view="production">Open production board →</button></div><div class="dashboard-list">${activeRecipes.slice(0, 5).map(item => `<div class="dashboard-list-row"><span class="recipe-icon">◇</span><div><strong>${esc(item.name)}</strong><small>${esc(item.category)} · ${item.ingredients.length} ingredients</small></div>${canSeeRecipeCosts ? `<span class="tag">${money(recipePortionCost(item))} / portion</span>` : ''}</div>`).join('') || '<p class="panel-subtitle">No active recipes are available.</p>'}</div><div class="category-chips">${recipeCategories.map(item => `<span>${esc(item)}</span>`).join('')}</div></div>`;
   const costAnalytics = ['Administrator', 'Manager'].includes(state.role)
-    ? `<div class="panel dashboard-cost-analytics"><div class="panel-header"><div><div class="panel-title">Inventory valuation &amp; cost analytics</div><div class="panel-subtitle">Current stock value and costs recorded today</div></div><button class="text-btn" data-view="reports">Open Reports</button></div><div class="inventory-valuation-hero"><span>Inventory value</span><strong>${money(inventoryValue())}</strong><small>Current stock × unit cost</small>${inventoryMovementValueTrend}</div><div class="analytics-stack"><div><span>Logged production cost <small> · ${productionToday} batches</small></span><strong>${money(productionCost(todayDate))}</strong></div><div><span>Logged waste cost <small> · ${wasteToday} entries</small></span><strong>${money(wasteCost(todayDate))}</strong></div></div></div>`
+    ? `<div class="panel dashboard-cost-analytics" data-live-dashboard="inventory-value"><div class="panel-header"><div><div class="panel-title">Inventory valuation &amp; cost analytics</div><div class="panel-subtitle">Current stock value and costs recorded today</div></div><button class="text-btn" data-view="reports">Open Reports</button></div><div class="inventory-valuation-hero"><span>Inventory value</span><strong>${money(inventoryValue())}</strong><small>Current stock × unit cost</small>${inventoryMovementValueTrend}</div><div class="analytics-stack"><div><span>Logged production cost <small> · ${productionToday} batches</small></span><strong>${money(productionCost(todayDate))}</strong></div><div><span>Logged waste cost <small> · ${wasteToday} entries</small></span><strong>${money(wasteCost(todayDate))}</strong></div></div></div>`
     : state.role === 'Inventory Clerk'
-      ? `<div class="panel dashboard-cost-analytics"><div class="panel-header"><div><div class="panel-title">Inventory valuation</div><div class="panel-subtitle">Current stock multiplied by unit cost</div></div><button class="text-btn" data-view="reports">Open Reports</button></div><div class="inventory-valuation-hero"><span>Inventory value</span><strong>${money(inventoryValue())}</strong><small>Current stock × unit cost</small>${inventoryMovementValueTrend}</div></div>`
+      ? `<div class="panel dashboard-cost-analytics" data-live-dashboard="inventory-value"><div class="panel-header"><div><div class="panel-title">Inventory valuation</div><div class="panel-subtitle">Current stock multiplied by unit cost</div></div><button class="text-btn" data-view="reports">Open Reports</button></div><div class="inventory-valuation-hero"><span>Inventory value</span><strong>${money(inventoryValue())}</strong><small>Current stock × unit cost</small>${inventoryMovementValueTrend}</div></div>`
     : '';
-  const reservationPanel = `<div class="panel reservation-summary-panel"><div class="panel-header"><div><div class="panel-title">Reservation service</div><div class="reservation-attention-summary" role="group" aria-label="Reservation attention summary"><span><strong>${todayReservations.length}</strong> today</span><span><strong>${pendingReservations.length}</strong> pending approval</span><span><strong>${unassignedToday}</strong> unassigned today</span><span><strong>${arrivingSoon}</strong> arriving in 2 hours</span></div></div><button class="text-btn" data-view="reservations">Manage reservations</button></div><div class="dashboard-list">${prioritizedReservations.map(item => `<div class="dashboard-list-row"><span class="ingredient-dot">${esc(item.name.charAt(0))}</span><div><strong>${esc(item.name)}</strong><small>${esc(item.time)} · ${item.guests} guests · ${esc(item.table || 'Unassigned')}</small></div><span class="status">${esc(item.status)}</span></div>`).join('') || '<p class="panel-subtitle">No reservations scheduled for today.</p>'}</div></div>`;
+  const reservationPanel = `<div class="panel reservation-summary-panel" data-live-dashboard="reservation-summary"><div class="panel-header"><div><div class="panel-title">Reservation service</div><div class="reservation-attention-summary" role="group" aria-label="Reservation attention summary"><span><strong>${todayReservations.length}</strong> today</span><span><strong>${pendingReservations.length}</strong> pending approval</span><span><strong>${unassignedToday}</strong> unassigned today</span><span><strong>${arrivingSoon}</strong> arriving in 2 hours</span></div></div><button class="text-btn" data-view="reservations">Manage reservations</button></div><div class="dashboard-list">${prioritizedReservations.map(item => `<div class="dashboard-list-row"><span class="ingredient-dot">${esc(item.name.charAt(0))}</span><div><strong>${esc(item.name)}</strong><small>${esc(item.time)} · ${item.guests} guests · ${esc(item.table || 'Unassigned')}</small></div><span class="status">${esc(item.status)}</span></div>`).join('') || '<p class="panel-subtitle">No reservations scheduled for today.</p>'}</div></div>`;
   const hasPriorityAlerts = out > 0 || low > 0 || expiringSevenDayCount > 0 || expiredBatchCount > 0;
   const priorityAlerts = inventoryRoles
-    ? `<section class="inventory-priority-panel" aria-labelledby="inventory-priority-title"><div class="inventory-priority-heading"><div><div class="eyebrow">Daily inventory focus</div><h2 id="inventory-priority-title">Priority alerts</h2></div><span class="inventory-alert-count">${hasPriorityAlerts ? 'Needs attention' : 'All clear'}</span></div><div class="inventory-priority-alerts">
+    ? `<section class="inventory-priority-panel" data-live-dashboard="inventory-alerts" aria-labelledby="inventory-priority-title"><div class="inventory-priority-heading"><div><div class="eyebrow">Daily inventory focus</div><h2 id="inventory-priority-title">Priority alerts</h2></div><span class="inventory-alert-count">${hasPriorityAlerts ? 'Needs attention' : 'All clear'}</span></div><div class="inventory-priority-alerts">
         <button type="button" class="inventory-priority-alert is-critical" data-dashboard-status="Out of Stock"><span class="inventory-alert-symbol" aria-hidden="true">!</span><span><strong>${out} out of stock</strong><small>Items at zero on-hand quantity</small></span><span class="inventory-alert-arrow" aria-hidden="true">→</span></button>
         <button type="button" class="inventory-priority-alert is-warning" data-dashboard-status="Low Stock"><span class="inventory-alert-symbol" aria-hidden="true">!</span><span><strong>${low} low stock</strong><small>Items at or below minimum</small></span><span class="inventory-alert-arrow" aria-hidden="true">→</span></button>
         <div class="inventory-priority-alert is-expiry"><span class="inventory-alert-symbol" aria-hidden="true">◷</span><span><strong>${expiringSevenDayCount} expiring soon</strong><small>Ingredients with dated stock in 7 days</small></span></div>
@@ -2222,7 +2483,7 @@ function roleDashboard() {
       return leftExpiry - rightExpiry || String(left.item.name).localeCompare(String(right.item.name));
     })
     .slice(0, 8);
-  const inventoryHealthPanel = `<div class="panel inventory-health-panel"><div class="panel-header"><div><div class="panel-title">Inventory health</div><div class="panel-subtitle">Current stock, nearest expiry, and status</div></div><button class="text-btn" data-view="ingredients">Manage inventory</button></div><div class="quick-filters inventory-health-filters">${['All', 'Out of Stock', 'Low Stock', 'Healthy'].map(item => `<button type="button" class="${state.ingredientStatus === item ? 'active' : ''} ${item === 'Out of Stock' ? 'filter-out' : item === 'Low Stock' ? 'filter-low' : item === 'Healthy' ? 'filter-healthy' : ''}" data-inventory-health-filter="${item}" aria-pressed="${state.ingredientStatus === item}">${item}<b>${item === 'All' ? ingredients.length : ingredients.filter(x => stockStatus(x) === item).length}</b></button>`).join('')}</div><div class="inventory-health-table-wrap"><table class="inventory-health-table"><thead><tr><th scope="col">Ingredient</th><th scope="col">Current stock</th><th scope="col">Days to expiry</th><th scope="col">Status</th></tr></thead><tbody>${inventoryHealthRows.map(({ item, status, nearestExpiry }) => {
+  const inventoryHealthPanel = `<div class="panel inventory-health-panel" data-live-dashboard="inventory-health"><div class="panel-header"><div><div class="panel-title">Inventory health</div><div class="panel-subtitle">Current stock, nearest expiry, and status</div></div><button class="text-btn" data-view="ingredients">Manage inventory</button></div><div class="quick-filters inventory-health-filters">${['All', 'Out of Stock', 'Low Stock', 'Healthy'].map(item => `<button type="button" class="${state.ingredientStatus === item ? 'active' : ''} ${item === 'Out of Stock' ? 'filter-out' : item === 'Low Stock' ? 'filter-low' : item === 'Healthy' ? 'filter-healthy' : ''}" data-inventory-health-filter="${item}" aria-pressed="${state.ingredientStatus === item}">${item}<b>${item === 'All' ? ingredients.length : ingredients.filter(x => stockStatus(x) === item).length}</b></button>`).join('')}</div><div class="inventory-health-table-wrap"><table class="inventory-health-table"><thead><tr><th scope="col">Ingredient</th><th scope="col">Current stock</th><th scope="col">Days to expiry</th><th scope="col">Status</th></tr></thead><tbody>${inventoryHealthRows.map(({ item, status, nearestExpiry }) => {
     const expiryDays = nearestExpiry?.expiry.daysUntilExpiry;
     const expiryTone = !nearestExpiry ? 'is-neutral'
       : nearestExpiry.expiry.status === 'Expired' ? 'is-expired'
@@ -2232,7 +2493,7 @@ function roleDashboard() {
     const statusTone = status === 'Healthy' ? 'status-good' : status === 'Out of Stock' ? 'status-out' : 'status-low';
     return `<tr data-view="ingredients"><td data-label="Ingredient"><strong class="inventory-health-item-name">${esc(item.name)}</strong></td><td data-label="Current stock"><span class="inventory-health-stock"><strong>${formatStockQuantity(item.stock)} ${esc(item.unit)}</strong><small>Minimum ${formatStockQuantity(item.minimum)} ${esc(item.unit)}</small></span></td><td data-label="Days to expiry"><span class="inventory-health-expiry ${expiryTone}">${esc(nearestExpiry ? inventoryExpiryLabel(expiryDays) : 'Not tracked')}</span></td><td data-label="Status"><span class="status ${statusTone}">${status}</span></td></tr>`;
   }).join('') || '<tr><td class="inventory-health-empty" colspan="4">No ingredients match this status.</td></tr>'}</tbody></table></div></div>`;
-  const expiringSoonPanel = `<section class="panel inventory-expiring-panel" aria-labelledby="inventory-expiring-title"><div class="panel-header"><div><div class="panel-title" id="inventory-expiring-title">Expiring soon</div><div class="panel-subtitle">Prioritized by the earliest dated stock</div></div><span class="inventory-panel-icon inventory-expiry-icon" aria-hidden="true">◷</span></div><div class="inventory-expiry-summary"><div><strong>${expiringTodayCount}</strong><span>Expiring today</span></div><div><strong>${expiringThreeDayCount}</strong><span>In the next 3 days</span></div><div><strong>${expiringSevenDayCount}</strong><span>In the next 7 days</span></div></div><div class="inventory-expiring-list">${expiringIngredients.slice(0, 5).map(({ batch, product, expiry }) => `<div class="inventory-expiring-row ${expiry.daysUntilExpiry === 0 ? 'is-today' : ''}"><span class="inventory-expiry-mark ${expiry.daysUntilExpiry === 0 ? 'is-today' : expiry.daysUntilExpiry <= 3 ? 'is-soon' : ''}" aria-hidden="true">!</span><div><strong>${esc(product.name)}</strong><small>${formatStockQuantity(batch.quantityRemaining)} ${esc(product.unit)} · ${esc(inventoryBatchLabel(batch))}</small></div><span class="inventory-expiry-days">${expiry.daysUntilExpiry === 0 ? 'Today' : `${expiry.daysUntilExpiry} day${expiry.daysUntilExpiry === 1 ? '' : 's'}`}</span></div>`).join('') || '<p class="inventory-empty-state">No ingredients are due to expire in the next 7 days.</p>'}</div></section>`;
+  const expiringSoonPanel = `<section class="panel inventory-expiring-panel" data-live-dashboard="inventory-expiry" aria-labelledby="inventory-expiring-title"><div class="panel-header"><div><div class="panel-title" id="inventory-expiring-title">Expiring soon</div><div class="panel-subtitle">Prioritized by the earliest dated stock</div></div><span class="inventory-panel-icon inventory-expiry-icon" aria-hidden="true">◷</span></div><div class="inventory-expiry-summary"><div><strong>${expiringTodayCount}</strong><span>Expiring today</span></div><div><strong>${expiringThreeDayCount}</strong><span>In the next 3 days</span></div><div><strong>${expiringSevenDayCount}</strong><span>In the next 7 days</span></div></div><div class="inventory-expiring-list">${expiringIngredients.slice(0, 5).map(({ batch, product, expiry }) => `<div class="inventory-expiring-row ${expiry.daysUntilExpiry === 0 ? 'is-today' : ''}"><span class="inventory-expiry-mark ${expiry.daysUntilExpiry === 0 ? 'is-today' : expiry.daysUntilExpiry <= 3 ? 'is-soon' : ''}" aria-hidden="true">!</span><div><strong>${esc(product.name)}</strong><small>${formatStockQuantity(batch.quantityRemaining)} ${esc(product.unit)} · ${esc(inventoryBatchLabel(batch))}</small></div><span class="inventory-expiry-days">${expiry.daysUntilExpiry === 0 ? 'Today' : `${expiry.daysUntilExpiry} day${expiry.daysUntilExpiry === 1 ? '' : 's'}`}</span></div>`).join('') || '<p class="inventory-empty-state">No ingredients are due to expire in the next 7 days.</p>'}</div></section>`;
   const recentInventoryActivities = all('inventoryTransactions').map(item => ({
     date: item.date || '',
     kind: Number(item.quantity) > 0 ? 'Received' : (item.type || 'Adjusted'),
@@ -2240,18 +2501,18 @@ function roleDashboard() {
     detail: `${Number(item.quantity) > 0 ? '+' : ''}${formatStockQuantity(item.quantity)} ${ingredientById.get(String(item.ingredientId))?.unit || ''}`.trim(),
     time: item.date || ''
   })).sort((left, right) => right.date.localeCompare(left.date));
-  const recentActivityPanel = `<section class="panel inventory-activity-panel" aria-labelledby="inventory-activity-title"><div class="panel-header"><div><div class="panel-title" id="inventory-activity-title">Recent activity</div><div class="panel-subtitle">Latest inventory movements</div></div><span class="inventory-panel-icon" aria-hidden="true">↻</span></div><div class="inventory-activity-list">${recentInventoryActivities.slice(0, 5).map(item => `<div class="inventory-activity-row"><span class="inventory-activity-dot ${item.kind === 'Received' ? 'is-received' : 'is-adjusted'}" aria-hidden="true">${item.kind === 'Received' ? '+' : '−'}</span><div><strong>${esc(item.kind)} · ${esc(item.name)}</strong><small>${esc(item.detail)}</small></div><time${item.time ? ` datetime="${esc(item.time)}"` : ''}>${esc(inventoryActivityDateLabel(item.time))}</time></div>`).join('') || '<p class="inventory-empty-state">Inventory activity will appear here when stock is received or adjusted.</p>'}</div></section>`;
+  const recentActivityPanel = `<section class="panel inventory-activity-panel" data-live-dashboard="inventory-activity" aria-labelledby="inventory-activity-title"><div class="panel-header"><div><div class="panel-title" id="inventory-activity-title">Recent activity</div><div class="panel-subtitle">Latest inventory movements</div></div><span class="inventory-panel-icon" aria-hidden="true">↻</span></div><div class="inventory-activity-list">${recentInventoryActivities.slice(0, 5).map(item => `<div class="inventory-activity-row"><span class="inventory-activity-dot ${item.kind === 'Received' ? 'is-received' : 'is-adjusted'}" aria-hidden="true">${item.kind === 'Received' ? '+' : '−'}</span><div><strong>${esc(item.kind)} · ${esc(item.name)}</strong><small>${esc(item.detail)}</small></div><time${item.time ? ` datetime="${esc(item.time)}"` : ''}>${esc(inventoryActivityDateLabel(item.time))}</time></div>`).join('') || '<p class="inventory-empty-state">Inventory activity will appear here when stock is received or adjusted.</p>'}</div></section>`;
   const revenueDashboardErrorPanel = canAccessRevenue() && revenueDashboardError
-    ? `<div class="panel error-state" role="alert">${esc(revenueDashboardError)} <button class="ghost-btn" data-action="retry-revenue-dashboard">Retry dashboard</button></div>`
+    ? `<div class="panel error-state" data-live-dashboard="revenue-error" role="alert">${esc(revenueDashboardError)} <button class="ghost-btn" data-action="retry-revenue-dashboard">Retry dashboard</button></div>`
     : '';
-  const fohMetrics = canAccess('reservations') ? `<div class="panel front-of-house-panel"><div class="panel-title">Front-of-house today</div><div class="metric-grid compact-metric-grid">${metric('Reservations', todayReservations.length, shellIcon('calendar'), 'orange-icon', 'Scheduled today')}${metric('Walk-ins', todayWalkIns, shellIcon('person'), 'purple-icon', 'Recorded today')}${metric('Seated covers', seatedCovers, shellIcon('check'), 'green-icon', 'Currently seated')}</div></div>` : '';
+  const fohMetrics = canAccess('reservations') ? `<div class="panel front-of-house-panel" data-live-dashboard="front-of-house"><div class="panel-title">Front-of-house today</div><div class="metric-grid compact-metric-grid">${metric('Reservations', todayReservations.length, shellIcon('calendar'), 'orange-icon', 'Scheduled today')}${metric('Walk-ins', todayWalkIns, shellIcon('person'), 'purple-icon', 'Recorded today')}${metric('Seated covers', seatedCovers, shellIcon('check'), 'green-icon', 'Currently seated')}</div></div>` : '';
   const inventoryDashboardPanels = `<div class="dashboard-grid inventory-control-grid">${inventoryHealthPanel}<div class="inventory-dashboard-side-rail">${expiringSoonPanel}${recentActivityPanel}</div></div>`;
   const operationalPanels = state.role === 'Inventory Clerk'
     ? inventoryDashboardPanels
     : state.role === 'Manager'
       ? `${inventoryDashboardPanels}<div class="dashboard-grid">${reservationPanel}</div>`
       : `${inventoryDashboardPanels}<div class="dashboard-grid">${reservationPanel}</div>`;
-  return `<div class="welcome-row"><div><div class="eyebrow">${eyebrow}</div><h1>${dashboardGreeting()}</h1><p>${subtitle}</p><p class="dashboard-date">Business date · <time datetime="${businessDate}">${esc(businessDateLabel)}</time></p></div>${state.role === 'Receptionist' ? '<button class="primary-btn" data-action="open-reservation">+ New reservation</button>' : state.role === 'Inventory Clerk' || state.role === 'Administrator' || state.role === 'Manager' ? '<button class="primary-btn" data-action="open-receiving">+ Receive inventory</button>' : '<button class="primary-btn" data-view="production">Open production board</button>'}</div>${priorityAlerts}${revenueDashboardErrorPanel}<div class="metric-grid role-metric-grid">${cards.join('')}</div>${fohMetrics}${state.role === 'Receptionist' ? `<div class="dashboard-grid">${reservationPanel}<div class="panel"><div class="panel-title">Front-of-house checklist</div><div class="checklist"><span>✓ Confirm pending bookings</span><span>○ Check in arriving guests</span><span>○ Review table assignments</span></div></div></div>` : state.role === 'Chef / Kitchen Staff' ? `<div class="dashboard-grid">${kitchenPanel}<div class="panel"><div class="panel-title">Today’s kitchen checklist</div><div class="checklist"><span>✓ Review today’s prep targets</span><span>○ Start a batch from the production board</span><span>○ Mark each cooked batch ready</span></div></div></div>` : operationalPanels}${state.role === 'Chef / Kitchen Staff' ? '' : costAnalytics}`;
+  return `<div class="welcome-row"><div><div class="eyebrow">${eyebrow}</div><h1>${dashboardGreeting()}</h1><p>${subtitle}</p><p class="dashboard-date">Business date · <time datetime="${businessDate}">${esc(businessDateLabel)}</time></p></div>${state.role === 'Receptionist' ? '<button class="primary-btn" data-action="open-reservation">+ New reservation</button>' : state.role === 'Inventory Clerk' || state.role === 'Administrator' || state.role === 'Manager' ? '<button class="primary-btn" data-action="open-receiving">+ Receive inventory</button>' : '<button class="primary-btn" data-view="production">Open production board</button>'}</div>${priorityAlerts}${revenueDashboardErrorPanel}<div class="metric-grid role-metric-grid" data-live-dashboard="metrics">${cards.join('')}</div>${fohMetrics}${state.role === 'Receptionist' ? `<div class="dashboard-grid">${reservationPanel}<div class="panel"><div class="panel-title">Front-of-house checklist</div><div class="checklist"><span>✓ Confirm pending bookings</span><span>○ Check in arriving guests</span><span>○ Review table assignments</span></div></div></div>` : state.role === 'Chef / Kitchen Staff' ? `<div class="dashboard-grid">${kitchenPanel}<div class="panel"><div class="panel-title">Today’s kitchen checklist</div><div class="checklist"><span>✓ Review today’s prep targets</span><span>○ Start a batch from the production board</span><span>○ Mark each cooked batch ready</span></div></div></div>` : operationalPanels}${state.role === 'Chef / Kitchen Staff' ? '' : costAnalytics}`;
 }
 function inventoryBatchVisibility(productBatches, asOfDate = manilaBusinessToday()) {
   const classified = productBatches.map(batch => ({
@@ -2880,7 +3141,7 @@ function productionBoardPage() {
   const readyTab = readyTabActive && ready.length
     ? `<section class="panel production-ready-panel" aria-label="Ready production batches"><div class="production-queue-list">${readyRows}</div></section>`
     : '';
-  return `${pageHeader('Buffet kitchen', 'Production board', 'Start, monitor, and complete today’s production batches.', `<div class="production-page-actions"><button class="primary-btn" data-action="open-start-production">+ Start Production</button><button class="ghost-btn" data-action="toggle-production-history">${state.productionHistoryOpen ? 'Hide history' : 'View history'}</button></div>`)}
+  return `<div class="production-board-live" data-live-production="board">${pageHeader('Buffet kitchen', 'Production board', 'Start, monitor, and complete today’s production batches.', `<div class="production-page-actions"><button class="primary-btn" data-action="open-start-production">+ Start Production</button><button class="ghost-btn" data-action="toggle-production-history">${state.productionHistoryOpen ? 'Hide history' : 'View history'}</button></div>`)}
     <div class="production-date-bar"><div><strong>Today’s service</strong><small>${new Date(`${today()}T12:00:00`).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })}</small></div><span class="tag">${cooking.length} cooking · ${rows.filter(item => item.status === 'Ready').length} ready</span></div>
     ${productionBoardPriorityAlerts(prepTargets)}
     ${kitchenProductionSummary(rows)}
@@ -2894,7 +3155,28 @@ function productionBoardPage() {
       <button type="button" class="${readyTabActive ? 'active' : ''}" aria-pressed="${readyTabActive}" data-production-queue-tab="ready">Ready batches <span>${rows.filter(item => item.status === 'Ready').length}</span></button>
     </div>
     ${readyTab}
-    ${state.productionHistoryOpen ? productionHistoryPanel() : ''}`;
+    ${state.productionHistoryOpen ? productionHistoryPanel() : ''}</div>`;
+}
+function refreshLiveProductionBoard() {
+  const current = document.querySelector('#app [data-live-production="board"]');
+  if (!current) return;
+  const activeFilter = document.activeElement?.closest('[data-history-filter]');
+  const filterName = activeFilter?.dataset.historyFilter;
+  const filterValue = activeFilter?.value;
+  const template = document.createElement('template');
+  template.innerHTML = productionBoardPage();
+  const next = template.content.querySelector('[data-live-production="board"]');
+  if (!next) return;
+  const replacement = next.cloneNode(true);
+  current.replaceWith(replacement);
+  normaliseRenderedStatuses(replacement);
+  if (filterName) {
+    const restoredFilter = replacement.querySelector(`[data-history-filter="${filterName}"]`);
+    if (restoredFilter) {
+      restoredFilter.value = filterValue;
+      restoredFilter.focus({ preventScroll: true });
+    }
+  }
 }
 
 function kitchenHistoricalInsights(reportTab) {
@@ -2981,14 +3263,14 @@ function kitchenHistoricalInsights(reportTab) {
   return '';
 }
 
-async function loadProductionBoard(force = false) {
+async function loadProductionBoard(force = false, { renderUI = true } = {}) {
   const date = today();
   const board = state.productionBoard;
   if (!state.user || board.loading || (!force && board.loaded && board.date === date)) return false;
   board.loading = true;
   board.date = date;
   board.error = '';
-  if (['production', 'recipes'].includes(state.view)) render();
+  if (renderUI && ['production', 'recipes'].includes(state.view)) render();
   try {
     board.rows = await window.supabaseRecord.loadProductionBatches(date);
     board.loaded = true;
@@ -3000,7 +3282,7 @@ async function loadProductionBoard(force = false) {
     return false;
   } finally {
     board.loading = false;
-    if (['production', 'recipes'].includes(state.view)) render();
+    if (renderUI && ['production', 'recipes'].includes(state.view)) render();
   }
 }
 function kitchenProductionSummary(rows) {
@@ -3591,7 +3873,7 @@ async function loadPricingHistory(force = false) {
     if (state.view === 'charge-catalog' && state.role === 'Administrator') render();
   }
 }
-async function loadProductionHistory(force = false) {
+async function loadProductionHistory(force = false, { renderUI = true } = {}) {
   const history = state.productionHistory;
   const from = history.from || today();
   const to = history.to || today();
@@ -3600,7 +3882,7 @@ async function loadProductionHistory(force = false) {
   history.from = from;
   history.to = to;
   history.error = '';
-  if (state.view === 'production') render();
+  if (renderUI && state.view === 'production') render();
   try {
     history.rows = await window.supabaseRecord.loadProductionHistory(from, to);
     history.loaded = true;
@@ -3612,7 +3894,7 @@ async function loadProductionHistory(force = false) {
     return false;
   } finally {
     history.loading = false;
-    if (state.view === 'production') render();
+    if (renderUI && state.view === 'production') render();
   }
 }
 function ratesPage() {
@@ -3807,6 +4089,21 @@ function chargeCatalogPage() {
       description: 'Amount added per paying guest when the service charge is set per guest.',
       appliedInWorkflow: true
     },
+    business_event_large_sale_threshold: {
+      label: 'Large sale alert threshold',
+      description: 'Notify Administrators, Managers, and cashiers when a closed bill reaches this paid-total amount.',
+      appliedInWorkflow: true
+    },
+    business_event_daily_waste_count_threshold: {
+      label: 'Daily waste alert threshold',
+      description: 'Notify operations when today’s ingredient and prepared-food waste entries exceed this count.',
+      appliedInWorkflow: true
+    },
+    business_event_production_delay_minutes: {
+      label: 'Production delay threshold',
+      description: 'Notify operations when a Cooking batch remains in progress beyond this many minutes.',
+      appliedInWorkflow: true
+    },
     pos_print_title: {
       label: 'Saved billing statement heading',
       description: 'Stored preference only; printed statements currently use the built-in heading.',
@@ -3832,6 +4129,9 @@ function chargeCatalogPage() {
   const settingValue = item => {
     if (item.key === 'pos_max_shift_hours') return `${esc(String(item.value || ''))} hours`;
     if (['pos_extra_pax_rate', 'pos_service_charge_per_head'].includes(item.key)) return money(item.value || 0);
+    if (item.key === 'business_event_large_sale_threshold') return money(item.value || 0);
+    if (item.key === 'business_event_daily_waste_count_threshold') return `${esc(String(item.value || ''))} entries`;
+    if (item.key === 'business_event_production_delay_minutes') return `${esc(String(item.value || ''))} minutes`;
     if (item.key === 'pos_service_charge_percent') return `${Number(item.value || 0).toFixed(2)}%`;
     if (item.key === 'pos_service_charge_mode') {
       return ({ none: 'Off', percent: 'Percentage', per_head: 'Per guest' })[item.value] || esc(String(item.value || 'Not set'));
@@ -9842,9 +10142,12 @@ async function handleSubmit(form, submitter = null) {
       }
     } else if (!Number.isFinite(numericValue) || numericValue < 0
       || (setting.key === 'pos_max_shift_hours' && (!Number.isInteger(numericValue) || numericValue < 1 || numericValue > 72))
+      || (setting.key === 'business_event_large_sale_threshold' && (numericValue < 1 || numericValue > 1000000))
+      || (setting.key === 'business_event_daily_waste_count_threshold' && (!Number.isInteger(numericValue) || numericValue < 1 || numericValue > 1000))
+      || (setting.key === 'business_event_production_delay_minutes' && (!Number.isInteger(numericValue) || numericValue < 1 || numericValue > 1440))
       || (setting.key === 'pos_service_charge_percent' && numericValue > 100)
       || (setting.key === 'pos_service_charge_per_head' && numericValue > 10000)) {
-      return toast('Enter a valid non-negative value within the allowed range for this POS rule.', 'error');
+      return toast('Enter a valid value within the allowed range for this POS or business alert setting.', 'error');
     }
     if (setting.key !== 'pos_service_charge_mode') value = String(numericValue);
     await save('posSettings', all('posSettings').map(item =>
@@ -11398,12 +11701,31 @@ function posSettingForm(setting) {
     pos_extra_pax_rate: ['additional guest rate', 'Cash price per extra guest'],
     pos_service_charge_mode: ['service charge calculation', 'Calculation mode'],
     pos_service_charge_percent: ['service charge percentage', 'Percentage rate'],
-    pos_service_charge_per_head: ['service charge per guest', 'Amount per guest']
+    pos_service_charge_per_head: ['service charge per guest', 'Amount per guest'],
+    business_event_large_sale_threshold: ['large sale alert threshold', 'Paid bill total in PHP'],
+    business_event_daily_waste_count_threshold: ['daily waste alert threshold', 'Waste entries per Manila business day'],
+    business_event_production_delay_minutes: ['production delay threshold', 'Minutes a batch may remain Cooking']
   };
   const [title, label] = settingLabels[setting.key];
+  const integerSetting = [
+    'pos_max_shift_hours',
+    'business_event_daily_waste_count_threshold',
+    'business_event_production_delay_minutes'
+  ].includes(setting.key);
+  const minimum = [
+    'pos_max_shift_hours',
+    'business_event_large_sale_threshold',
+    'business_event_daily_waste_count_threshold',
+    'business_event_production_delay_minutes'
+  ].includes(setting.key) ? 1 : 0;
+  const maximum = setting.key === 'pos_max_shift_hours' ? 72
+    : setting.key === 'business_event_daily_waste_count_threshold' ? 1000
+      : setting.key === 'business_event_production_delay_minutes' ? 1440
+        : setting.key === 'pos_service_charge_percent' ? 100
+          : setting.key === 'pos_service_charge_per_head' ? 10000 : 1000000;
   const input = setting.key === 'pos_service_charge_mode'
     ? `<select name="value"><option value="none" ${setting.value === 'none' ? 'selected' : ''}>Off</option><option value="percent" ${setting.value === 'percent' ? 'selected' : ''}>Percentage</option><option value="per_head" ${setting.value === 'per_head' ? 'selected' : ''}>Per guest</option></select>`
-    : `<input name="value" type="number" min="0" max="${setting.key === 'pos_max_shift_hours' ? '72' : setting.key === 'pos_service_charge_percent' ? '100' : setting.key === 'pos_service_charge_per_head' ? '10000' : '1000000'}" step="${setting.key === 'pos_max_shift_hours' ? '1' : '0.01'}" value="${esc(setting.value)}" required>`;
+    : `<input name="value" type="number" min="${minimum}" max="${maximum}" step="${integerSetting ? '1' : '0.01'}" value="${esc(setting.value)}" required>`;
   modal(`Configure ${title}`,
     `<label>${label}${input}</label>`,
     'Save setting');
@@ -13089,6 +13411,190 @@ window.addEventListener('offline', () => {
   realtimeConnected = false;
   setSyncState('offline');
 });
+function showRealtimeOperationalMessage(key, message) {
+  if (document.querySelector('#modalForm') || state.modalDirty) return;
+  const now = Date.now();
+  if (now - (realtimeToastTimes.get(key) || 0) < 4000) return;
+  realtimeToastTimes.set(key, now);
+  toast(message);
+}
+function showRealtimeOperationalToast(eventName, payload) {
+  const eventType = String(payload?.eventType || '');
+  const messages = {
+    'reservation-created': 'Reservation created',
+    'reservation-approved': 'Reservation approved',
+    'reservation-rejected': 'Reservation rejected',
+    'reservation-cancelled': 'Reservation cancelled',
+    'reservation-completed': 'Reservation completed',
+    'inventory-updated': eventType === 'production-consumed'
+      ? 'Production started · inventory updated'
+      : 'Inventory updated',
+    'low-stock-alert': 'Low Stock Alert',
+    'out-of-stock-alert': 'Out of Stock Alert',
+    'pos-updated': eventType === 'bill-closed' ? 'Bill closed'
+      : eventType === 'shift-opened' ? 'Shift opened'
+        : eventType === 'shift-closed' ? 'Shift closed'
+          : eventType === 'deposit-recorded' ? 'Deposit recorded'
+            : 'POS updated',
+    'shift-opened': 'Shift opened',
+    'shift-closed': 'Shift closed',
+    'bill-completed': 'Bill completed',
+    'large-sale-recorded': 'Large sale recorded',
+    'production-started': 'Production started',
+    'production-completed': 'Production completed',
+    'production-delayed': 'Production delayed',
+    'production-target-reached': 'Production target reached',
+    'high-waste-alert': 'High waste alert',
+    'deposit-recorded': 'Deposit recorded',
+    'notification-created': 'New notification'
+  };
+  const message = messages[eventName];
+  if (!message) return;
+  const dedupeKey = eventName === 'pos-updated' && ['shift-opened', 'shift-closed'].includes(eventType)
+    ? eventType
+    : eventName;
+  showRealtimeOperationalMessage(dedupeKey, message);
+}
+const businessEventFamily = Object.freeze({
+  'low-stock-alert': 'inventory',
+  'out-of-stock-alert': 'inventory',
+  'reservation-approved': 'reservations',
+  'reservation-rejected': 'reservations',
+  'reservation-cancelled': 'reservations',
+  'reservation-completed': 'reservations',
+  'production-started': 'production',
+  'production-completed': 'production',
+  'production-delayed': 'production',
+  'production-target-reached': 'production',
+  'shift-opened': 'pos',
+  'shift-closed': 'pos',
+  'bill-completed': 'pos',
+  'large-sale-recorded': 'pos',
+  'high-waste-alert': 'waste'
+});
+const businessEventCollectionsByRole = Object.freeze({
+  Administrator: {
+    inventory: ['ingredients', 'inventoryTransactions', 'inventoryBatches', 'notifications'],
+    reservations: ['reservations', 'restaurantTables', 'notifications'],
+    pos: ['posBills', 'billLines', 'billPayments', 'shifts', 'cashMovements', 'reservationDeposits', 'reservations', 'restaurantTables', 'billApprovals', 'notifications'],
+    production: ['notifications'],
+    waste: ['wasteLogs', 'preparedFoodWasteLogs', 'notifications']
+  },
+  Manager: {
+    inventory: ['ingredients', 'inventoryTransactions', 'inventoryBatches', 'notifications'],
+    reservations: ['reservations', 'restaurantTables', 'notifications'],
+    pos: ['posBills', 'billLines', 'billPayments', 'shifts', 'cashMovements', 'reservationDeposits', 'reservations', 'restaurantTables', 'billApprovals', 'notifications'],
+    production: ['notifications'],
+    waste: ['wasteLogs', 'preparedFoodWasteLogs', 'notifications']
+  },
+  'Inventory Clerk': {
+    inventory: ['ingredients', 'inventoryTransactions', 'inventoryBatches', 'notifications']
+  },
+  'Chef / Kitchen Staff': {
+    inventory: ['ingredients', 'inventoryBatches', 'notifications'],
+    production: ['notifications'],
+    waste: ['wasteLogs', 'preparedFoodWasteLogs', 'notifications']
+  },
+  Receptionist: {
+    reservations: ['reservations', 'restaurantTables', 'notifications'],
+    pos: ['posBills', 'billLines', 'billPayments', 'shifts', 'cashMovements', 'reservationDeposits', 'reservations', 'restaurantTables', 'billApprovals', 'notifications']
+  }
+});
+window.addEventListener('roms-realtime-event', event => {
+  if (!supabaseSyncEnabled || !state.user) return;
+  const eventName = event.detail?.event;
+  const payload = event.detail?.payload;
+  showRealtimeOperationalToast(eventName, payload);
+  const shiftStatusEvent = eventName === 'shift-opened' || eventName === 'shift-closed'
+    || (eventName === 'pos-updated' && ['shift-opened', 'shift-closed'].includes(payload?.eventType));
+  if (shiftStatusEvent && realtimeConnected) {
+    refreshShiftFromSocket(payload);
+    return;
+  }
+  if (eventName === 'pos-updated' && payload?.eventType === 'bill-saved' && realtimeConnected) {
+    refreshBillFromSocket(payload);
+    return;
+  }
+  if (realtimeConnected) return;
+  const collectionsByRoleAndEvent = {
+    Administrator: {
+      'reservation-created': ['reservations', 'restaurantTables'],
+      'reservation-approved': ['reservations', 'restaurantTables'],
+      'reservation-rejected': ['reservations', 'restaurantTables'],
+      'reservation-cancelled': ['reservations', 'restaurantTables'],
+      'reservation-completed': ['reservations', 'restaurantTables'],
+      'inventory-updated': ['ingredients', 'inventoryTransactions', 'inventoryBatches', 'physicalCounts', 'notifications'],
+      'pos-updated': ['posBills', 'billLines', 'billPayments', 'shifts', 'cashMovements', 'reservationDeposits', 'reservations', 'restaurantTables', 'billApprovals'],
+      'shift-closed': ['shifts', 'cashMovements', 'posBills'],
+      'deposit-recorded': ['reservationDeposits', 'reservations'],
+      'notification-created': ['notifications', 'posNotifications']
+    },
+    Manager: {
+      'reservation-created': ['reservations', 'restaurantTables'],
+      'reservation-approved': ['reservations', 'restaurantTables'],
+      'reservation-rejected': ['reservations', 'restaurantTables'],
+      'reservation-cancelled': ['reservations', 'restaurantTables'],
+      'reservation-completed': ['reservations', 'restaurantTables'],
+      'inventory-updated': ['ingredients', 'inventoryTransactions', 'inventoryBatches', 'physicalCounts', 'notifications'],
+      'pos-updated': ['posBills', 'billLines', 'billPayments', 'shifts', 'cashMovements', 'reservationDeposits', 'reservations', 'restaurantTables', 'billApprovals'],
+      'shift-closed': ['shifts', 'cashMovements', 'posBills'],
+      'deposit-recorded': ['reservationDeposits', 'reservations'],
+      'notification-created': ['notifications', 'posNotifications']
+    },
+    'Inventory Clerk': {
+      'inventory-updated': ['ingredients', 'inventoryTransactions', 'inventoryBatches', 'notifications'],
+      'notification-created': ['notifications']
+    },
+    'Chef / Kitchen Staff': {
+      'inventory-updated': ['ingredients', 'inventoryBatches', 'notifications'],
+      'notification-created': ['notifications']
+    },
+    Receptionist: {
+      'reservation-created': ['reservations', 'restaurantTables'],
+      'reservation-approved': ['reservations', 'restaurantTables'],
+      'reservation-rejected': ['reservations', 'restaurantTables'],
+      'reservation-cancelled': ['reservations', 'restaurantTables'],
+      'reservation-completed': ['reservations', 'restaurantTables'],
+      'pos-updated': ['posBills', 'billLines', 'billPayments', 'shifts', 'cashMovements', 'reservationDeposits', 'reservations', 'restaurantTables', 'billApprovals'],
+      'shift-closed': ['shifts', 'cashMovements', 'posBills'],
+      'deposit-recorded': ['reservationDeposits', 'reservations'],
+      'notification-created': ['notifications']
+    }
+  };
+  const family = businessEventFamily[eventName];
+  const businessCollections = family
+    ? businessEventCollectionsByRole[state.role]?.[family] || []
+    : [];
+  const collections = [...new Set([
+    ...(collectionsByRoleAndEvent[state.role]?.[eventName] || []),
+    ...businessCollections
+  ])]
+    .filter(key => KEYS.includes(key));
+  if (!collections.length) return;
+  const liveComponents = eventName === 'inventory-updated' || family === 'inventory' ? realtimeDashboardComponents.inventory
+    : eventName.startsWith('reservation-') ? realtimeDashboardComponents.reservations
+      : ['pos-updated', 'shift-opened', 'shift-closed', 'bill-completed', 'large-sale-recorded', 'deposit-recorded'].includes(eventName) ? realtimeDashboardComponents.pos
+        : family === 'production' ? realtimeDashboardComponents.production
+        : [];
+  void refreshSavedCollections(collections, {
+    renderUI: !['dashboard', 'production'].includes(state.view),
+    liveComponents
+  }).then(async () => {
+    if (family === 'production' && ['dashboard', 'production'].includes(state.view)) {
+      await loadProductionBoard(true, { renderUI: false });
+      if (state.view === 'production') refreshLiveProductionBoard();
+      else refreshLiveDashboardComponents(realtimeDashboardComponents.production);
+    }
+    if (eventName !== 'inventory-updated' || payload?.eventType !== 'production-consumed'
+      || !['dashboard', 'production'].includes(state.view)) return;
+    await loadProductionBoard(true, { renderUI: false });
+    if (state.view === 'production') refreshLiveProductionBoard();
+    else refreshLiveDashboardComponents(realtimeDashboardComponents.production);
+  }).catch(error => {
+    realtimeNeedsResync = true;
+    console.error(`Socket.IO event "${eventName}" could not refresh Supabase data.`, error);
+  });
+});
 window.supabaseClient.auth.onAuthStateChange((event, session) => {
   if (event === 'PASSWORD_RECOVERY') {
     passwordRecoveryMode = true;
@@ -13300,8 +13806,8 @@ function clearFieldErrors(form) {
   form.querySelectorAll('[data-waste-reason-error],[data-prepared-waste-reason-error]').forEach(error => { error.hidden = true; });
 }
 
-function normaliseRenderedStatuses() {
-  document.querySelectorAll('.status, .stock-state').forEach(element => {
+function normaliseRenderedStatuses(root = document) {
+  root.querySelectorAll('.status, .stock-state').forEach(element => {
     const value = element.textContent.trim().toLowerCase();
     const tableAvailability = element.dataset.tableAvailability;
     const kind = tableAvailability === 'Available' ? 'good'
@@ -13607,13 +14113,13 @@ function updateReportChartsFromSpecs() {
     chart.update('none');
   });
 }
-async function loadRevenueDashboard(force = false) {
+async function loadRevenueDashboard(force = false, { renderUI = true } = {}) {
   if (!canAccessRevenue() || !state.user || revenueDashboardLoading) return;
   if (revenueDashboardData && !force) return;
   const requestId = ++revenueDashboardRequest;
   revenueDashboardLoading = true;
   revenueDashboardError = '';
-  if (force && state.view === 'dashboard') render();
+  if (renderUI && force && state.view === 'dashboard') render();
   try {
     const data = await window.supabaseRecord.posRevenueReport('dashboard');
     if (requestId === revenueDashboardRequest) revenueDashboardData = data;
@@ -13629,10 +14135,13 @@ async function loadRevenueDashboard(force = false) {
       if (revenueDashboardRefreshAfterLoad) {
         revenueDashboardRefreshAfterLoad = false;
         revenueDashboardData = null;
-        loadRevenueDashboard(true);
+        loadRevenueDashboard(true, { renderUI });
         return;
       }
-      if (state.view === 'dashboard') render();
+      if (state.view === 'dashboard') {
+        if (renderUI) render();
+        else refreshLiveDashboardComponents(['metrics', 'revenue-error']);
+      }
     }
   }
 }

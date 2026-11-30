@@ -156,6 +156,8 @@
     reservations: ['Administrator', 'Manager', 'Receptionist'],
     shifts: ['Administrator', 'Manager', 'Receptionist'],
     cashier: ['Administrator', 'Manager', 'Receptionist'],
+    production: ['Administrator', 'Manager', 'Chef / Kitchen Staff'],
+    waste: ['Administrator', 'Manager', 'Chef / Kitchen Staff', 'Inventory Clerk'],
     approvals: ['Administrator', 'Manager'],
     reports: ['Administrator', 'Manager'],
     revenue: ['Administrator', 'Manager']

@@ -40,6 +40,8 @@ If you already applied an earlier version of Phase 8, do **not** paste and rerun
 
 For an existing Phase 8 database, also run [`phase8_product_details_upgrade.sql`](../supabase/phase8_product_details_upgrade.sql) after the receiving invoice upgrade. This separate, rerunnable upgrade adds preferred supplier, expiry tracking, and product notes. Do not rerun the full Phase 8 migration to add these fields. Fresh installations using the current full Phase 8 migration do not need this additional upgrade.
 
+For databases that already have Phase 8 applied and expose inventory batches to Chef / Kitchen Staff as required by the production board, run [`058_kitchen_inventory_batch_read.sql`](../supabase/058_kitchen_inventory_batch_read.sql). This migration changes only the read policy for `inventory_batches`; it does not grant write access. Verify the change with [`058_kitchen_inventory_batch_read_acceptance.sql`](../supabase/058_kitchen_inventory_batch_read_acceptance.sql).
+
 After it runs:
 
 1. Inspect `public.inventory_migration_issues` for products with unknown unit conversions, duplicate product names, and legacy production rows without a recipe mapping. Resolve each issue before relying on converted quantities or migrated recipe versions.
@@ -90,6 +92,22 @@ After migration 020, apply [`021_waste_server_timestamp.sql`](../supabase/021_wa
 After Phase 9 has created `production_batches` and migration 021 is installed, back up the project and apply [`035_prepared_food_waste.sql`](../supabase/035_prepared_food_waste.sql) as the database owner before deploying the matching app. This additive migration stores cooked-dish waste in `prepared_food_waste_logs`, separate from `waste_logs`; its append-only RPC validates portions and reasons, captures the staff and time, audits the entry, and never invokes an ingredient-stock trigger. An optional ready production batch is stored as context only. Run [`035_prepared_food_waste_acceptance.sql`](../supabase/035_prepared_food_waste_acceptance.sql) to verify RLS, append-only enforcement, audit fields, idempotent retry, role denial, and unchanged ingredient stock. The acceptance requires Manager and Inventory Clerk profiles plus an ingredient with positive stock, and rolls back its fixture. The rollback script refuses to drop the feature if any prepared-food waste records exist.
 
 The Waste Logs page asks staff to choose Ingredient Waste or Prepared Food / Leftovers before entering details. Ingredient waste retains its existing stock preview, confirmation, and deduction. Prepared-food entries record dish, portions, reason, date, and optional batch without returning or deducting recipe ingredients. Reports show ingredient units and prepared portions separately; combined totals represent waste-entry counts, not a sum of unlike units or a new waste-cost calculation.
+
+## Phase 4 business event engine
+
+After the inventory, POS, reservation, production, and prepared-food waste migrations are installed, back up the project and apply [`059_business_event_engine.sql`](../supabase/059_business_event_engine.sql) as the database owner. The migration requires Supabase's `pg_cron` extension for production-delay events; it enables the extension and schedules a five-minute check. It uses PostgreSQL `AFTER` triggers so business-event notification rows commit or roll back with the underlying successful operation. Event history stays in the existing `notifications` table and appears in both the Notification Center and Activity Log for targeted roles; no business-record snapshots are copied into Socket.IO or `audit_logs`.
+
+The migration adds three Administrator-editable thresholds to Pricing & Billing Setup:
+
+- Large sale: PHP 10,000 initial paid-total threshold for a bill that transitions to Closed.
+- Daily waste: 5 waste-entry threshold. The count includes ingredient and prepared-food entries dated today in Manila time; it does not add their unlike quantities.
+- Production delay: 60 minutes after a batch starts in Cooking.
+
+Reservation rejection is represented by the existing `Pending` to `Cancelled` transition; the database status/workflow is not expanded. Production target reached uses the existing `prep_target` and ready-batch covers. A `Needs review` shift is considered closed for event purposes because it is an existing closing status.
+
+Run [`059_business_event_engine_acceptance.sql`](../supabase/059_business_event_engine_acceptance.sql) as the database owner. It checks the business-event functions, trigger installation, scheduled job, durable notification storage, low-stock role targets, and deduplication; its fixture is rolled back. In a staging project, also exercise each real status transition and threshold: cross an ingredient minimum and reach zero, approve/cancel/complete reservations, start/complete production and cross a prep target, leave a batch Cooking past its delay, close a shift and bill (including one above the large-sale threshold), and exceed the daily waste-entry threshold. Confirm that connected staff receive only events assigned to their roles, that event history appears in both notification views, and that Socket.IO payloads contain only event and entity identifiers.
+
+To disable event generation, run [`059_business_event_engine_rollback.sql`](../supabase/059_business_event_engine_rollback.sql). It removes the event triggers and scheduled job but intentionally retains threshold values, notification/activity history, the notification type constraint, and the shared `pg_cron` extension so no recorded data is lost.
 
 ## Phase 12 buffet recipe costs and production snapshots
 

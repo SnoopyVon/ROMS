@@ -2,15 +2,29 @@
 
 ## Architecture
 
-CostTrack is a browser application that uses Supabase as its backend-as-a-service:
+ROMS uses Supabase as its backend-as-a-service and a small Node.js/Express API for public reservation submission:
 
 ```text
-Browser UI
-  -> Supabase REST/PostgREST, RPC, Auth, and Realtime APIs
+Browser reservation form
+  -> Express POST /api/reservations
+  -> Supabase RPC public_create_reservation
   -> Supabase PostgreSQL database
+
+Other browser modules
+  -> Supabase REST/PostgREST, RPC, Auth, Realtime, and Storage APIs
 ```
 
-There is no separate Node.js, PHP, Python, or Express API server in this repository. The Supabase client is created in `frontend/supabase-config.js` with the project URL and publishable key.
+The Express API currently handles reservation creation only; other ROMS modules continue to use Supabase directly. Its source is in `server/`, and local setup is documented in [`EXPRESS-BACKEND-SETUP.md`](./EXPRESS-BACKEND-SETUP.md). The Supabase client used by the browser is created in `frontend/supabase-config.js` with the project URL and publishable key.
+
+## ROMS Express API
+
+The public reservation page sends new booking requests to the custom API:
+
+| Method and path | Purpose |
+| --- | --- |
+| `POST /api/reservations` | Validate the request shape, call the existing `public_create_reservation` RPC, and return the reservation reference. |
+
+The Express API uses the Supabase publishable key and does not use a service-role key. PostgreSQL remains authoritative for reservation validation, package pricing, rate limits, and database writes. The database RPC is still granted to `anon` and must remain safe even if a caller bypasses the Express route.
 
 ## Base URL and endpoint meaning
 
@@ -22,7 +36,7 @@ https://niiodqunoflblfcgdods.supabase.co
 
 An endpoint is a URL that receives a request for one operation, such as reading reservations or calling a database function. Supabase generates these endpoints from the database schema and functions.
 
-The browser sends requests through `@supabase/supabase-js`; application code normally uses `.from()`, `.rpc()`, `.auth`, and `.channel()` instead of constructing URLs manually.
+For direct Supabase requests, application code uses `@supabase/supabase-js` methods such as `.from()`, `.rpc()`, `.auth`, and `.channel()`. The public reservation page uses the Express API for reservation creation.
 
 ## REST table API
 
@@ -241,7 +255,7 @@ The `reservations` table stores:
 
 Reservation totals and table-capacity checks use `adults + senior_pwd_count + children`. The browser validates whole-number counts; the database enforces a positive total and table capacity. Walk-ins may have no email or phone. Other reservations still require at least one of them, and the application does not fabricate contact details.
 
-The public booking endpoint remains `POST /rest/v1/rpc/public_create_reservation` with the existing `payload` JSON argument. Website requests remain Pending, use the existing contact/rate-limit validation, default `senior_pwd_count` to `0`, and are tagged `Website` by the database. An optional `package_charge_item_id` and the displayed `package_unit_price` are checked against the active reservation package catalog, then the package is stored with a quantity derived server-side from validated guest categories. `public_list_reservation_packages` returns only active package IDs, names, and catalog prices; direct public reads of the charge-item table remain denied. Without a selected package, buffet rates still apply when the bill is prepared. Staff create or update reservations through the existing `reservations` table endpoint subject to RLS, triggers, and constraints; the optional source is selected from the supported list. From the Reservations page, confirming a pending booking can also assign an eligible table in the same update, or leave it unassigned when no table is chosen.
+The public booking page now submits to `POST /api/reservations`; the Express API calls `POST /rest/v1/rpc/public_create_reservation` with the existing `payload` JSON argument. Website requests remain Pending, use the existing contact/rate-limit validation, default `senior_pwd_count` to `0`, and are tagged `Website` by the database. An optional `package_charge_item_id` and the displayed `package_unit_price` are checked against the active reservation package catalog, then the package is stored with a quantity derived server-side from validated guest categories. `public_list_reservation_packages` returns only active package IDs, names, and catalog prices; direct public reads of the charge-item table remain denied. Without a selected package, buffet rates still apply when the bill is prepared. Staff create or update reservations through the existing `reservations` table endpoint subject to RLS, triggers, and constraints; the optional source is selected from the supported list. From the Reservations page, confirming a pending booking can also assign an eligible table in the same update, or leave it unassigned when no table is chosen.
 
 Example:
 
@@ -281,6 +295,17 @@ The channel is used to subscribe to database changes and refresh the relevant vi
 | --- | --- |
 | `costtrack:<user-id>:<view>` | Subscribe the current signed-in browser to relevant database changes for its active view |
 
+ROMS also uses a custom Socket.IO server for transient change signals. It does not replace the Supabase Realtime subscriptions or carry authoritative business data.
+
+| Socket.IO event | Server-assigned target rooms |
+| --- | --- |
+| `inventory-updated` | `staff:administrator`, `staff:manager`, `staff:inventory-clerk`, `staff:kitchen-staff` |
+| Reservation events (`reservation-created`, `reservation-approved`, `reservation-rejected`, `reservation-cancelled`, `reservation-completed`) | `staff:administrator`, `staff:manager`, `staff:receptionist` |
+| POS events (`pos-updated`, `shift-opened`, `shift-closed`, `deposit-recorded`, and bill events) | `staff:administrator`, `staff:manager`, `staff:cashier` |
+| `notification-created` | Only role rooms in the persisted notification's `target_roles` or `target_role` |
+
+Socket.IO authenticates the Supabase access token and checks for an Active profile before assigning rooms. A Receptionist is assigned to both `staff:receptionist` and `staff:cashier`; ROMS does not have a separate Cashier account role. Clients cannot request room membership. `notification-created` requires a persisted notification ID, and the server verifies the row and its target roles before delivery. Events contain metadata only and prompt the frontend to reload data from Supabase.
+
 ## Security and backend responsibilities
 
 Supabase provides the backend services used here:
@@ -290,21 +315,27 @@ Supabase provides the backend services used here:
 - Row-level security and database policies restrict access.
 - Auth identifies the current staff member.
 - Realtime distributes selected database changes.
+- Express validates public reservation requests and calls the existing reservation RPC.
 
-The frontend contains only the publishable Supabase key. A Supabase service-role key must never be placed in browser code.
+The browser and Express API use the Supabase publishable key. A Supabase service-role key must never be placed in browser code and is not required by the reservation API.
 
 ## Source locations
 
 - Client setup and REST/RPC data access: `frontend/supabase-config.js`
+- Browser API URL configuration: `frontend/api-config.js`
+- Express routes and server startup: `server/app.js`, `server/index.js`
 - UI calls, authentication flow, and Realtime subscription: `frontend/app.js`
 - Database tables, functions, triggers, and security policies: `supabase/`
-- Deployment and migration instructions: `SUPABASE-SETUP.md`
+- Express local setup: `EXPRESS-BACKEND-SETUP.md`
+- Supabase deployment and migration instructions: `SUPABASE-SETUP.md`
+- Socket.IO authentication, rooms, and event routing: `server/realtime.js`
+- Browser Socket.IO client: `frontend/realtime-client.js`
 
 ## Presentation checklist and likely questions
 
 ### What backend does the system use?
 
-The system uses Supabase as a backend-as-a-service. Supabase provides the PostgreSQL database, REST API, RPC API, authentication, security policies, and Realtime service. The repository does not contain a separate Express, Node.js, PHP, or Python server.
+The system uses Supabase as a backend-as-a-service and a small Node.js/Express API for public reservation submission. Supabase provides PostgreSQL, REST/RPC APIs, authentication, security policies, Realtime, and Storage. Other ROMS modules still call Supabase directly.
 
 ### What type of API is used?
 
@@ -314,6 +345,7 @@ The system uses several Supabase API services:
 2. **RPC API** for calling PostgreSQL functions that perform validated business operations.
 3. **Supabase Auth API** for login, sessions, password changes, and recovery.
 4. **Supabase Realtime WebSocket API** for database-change notifications.
+5. **Express HTTP API** for public reservation creation at `POST /api/reservations`.
 
 ### What exactly is RPC in this project?
 
@@ -379,14 +411,15 @@ The first reads reservation rows. The second runs the PostgreSQL function that c
 
 Recommended files and demonstrations:
 
-1. Open `index.html` and show that the browser loads the Supabase client.
-2. Open `frontend/supabase-config.js` and show `createClient()`, `.from()`, and `.rpc()`.
-3. Show one REST example, such as loading reservations.
-4. Show one RPC example, such as `public_create_reservation` or `report_analytics`.
-5. Open the corresponding SQL function in `supabase/` and show where validation and database logic run.
-6. Show Supabase Dashboard -> Database -> Functions and Table Editor.
-7. Explain that authentication and row-level security control who may call or modify data.
-8. Explain that Realtime refreshes relevant views when shared database records change.
+1. Open `frontend/landing-page/public.html` and show that the public reservation page loads the API configuration and Supabase client.
+2. Open `server/app.js` and show the Express `POST /api/reservations` handler.
+3. Open `server/app.js` and show `POST /api/reservations` calling the Supabase RPC.
+4. Submit a test reservation and follow its reference into the ROMS dashboard.
+5. Show one REST example, such as loading reservations.
+6. Open the corresponding SQL function in `supabase/` and show where authoritative validation and database logic run.
+7. Show Supabase Dashboard -> Database -> Functions and Table Editor.
+8. Explain that authentication and row-level security control who may call or modify data.
+9. Explain that Realtime refreshes relevant views when shared database records change.
 
 ### What happens during a request?
 
@@ -394,16 +427,16 @@ The normal request flow is:
 
 ```text
 User action
-  -> frontend/app.js event handler
-  -> frontend/supabase-config.js data-access method
-  -> Supabase API endpoint
+  -> frontend event handler and data-access method
+  -> Express API for public reservation creation, or Supabase API for other modules
+  -> Supabase RPC / REST endpoint
   -> Auth and row-level security checks
   -> PostgreSQL table or function
   -> response returned to the browser
   -> UI state refreshed
 ```
 
-For an RPC transaction, the PostgreSQL function may also run triggers and related updates before returning its result.
+For an RPC transaction, the PostgreSQL function may also run triggers and related updates before returning its result. For public reservations, Express calls `public_create_reservation`; the database still applies the definitive business rules.
 
 ### How is the API secured?
 
@@ -422,7 +455,7 @@ They can be demonstrated through the application, Supabase Dashboard API documen
 
 ### What are the system's limitations?
 
-- There is no custom `/api/...` route folder in this repository.
+- The custom Express API currently covers reservation creation only; most modules still call Supabase directly.
 - Supabase-generated endpoints depend on the database schema and deployed SQL migrations.
 - Direct REST access is still controlled by authentication and row-level security.
 - RPC functions must exist in the Supabase project before their frontend calls can succeed.
@@ -431,7 +464,7 @@ They can be demonstrated through the application, Supabase Dashboard API documen
 
 ### Short answer for a professor
 
-> "Our system uses Supabase as a backend-as-a-service. We use its REST API for table operations, its RPC API to execute validated PostgreSQL functions for complex transactions, Supabase Auth for authentication, and Realtime WebSockets for live updates. The frontend calls these services through `frontend/supabase-config.js`, while the database tables, functions, triggers, and row-level security policies are defined in the `supabase` SQL files."
+> "Our system uses Supabase as a backend-as-a-service and Node.js with Express for the public reservation API. The Express route validates the request and calls a PostgreSQL RPC in Supabase, where the database enforces the reservation rules. Other modules use Supabase REST/RPC, Auth, and Realtime directly, with database functions, triggers, and row-level security defined in our SQL migrations."
 
 ## User Management (migration 032)
 

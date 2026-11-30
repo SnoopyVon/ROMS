@@ -814,7 +814,12 @@ create policy suppliers_read on public.suppliers
 drop policy if exists inventory_batches_read on public.inventory_batches;
 create policy inventory_batches_read on public.inventory_batches
   for select to authenticated
-  using (public.has_app_role(array['Administrator', 'Manager', 'Inventory Clerk']));
+  using (public.has_app_role(array[
+    'Administrator',
+    'Manager',
+    'Inventory Clerk',
+    'Chef / Kitchen Staff'
+  ]));
 drop policy if exists stock_movements_read on public.stock_movements;
 create policy stock_movements_read on public.stock_movements
   for select to authenticated

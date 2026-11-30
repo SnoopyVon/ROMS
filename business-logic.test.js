@@ -1710,6 +1710,8 @@ test('notification role visibility excludes unauthorized operational and revenue
   const stock = { category: 'stock' };
   const reservation = { category: 'reservation' };
   const pos = { category: 'pos' };
+  const outOfStock = { category: 'operations', type: 'out-of-stock-alert', targetRoles: ['Administrator', 'Manager', 'Inventory Clerk', 'Chef / Kitchen Staff'] };
+  const cashierEvent = { category: 'operations', type: 'bill-completed', targetRoles: ['Administrator', 'Manager', 'Receptionist'] };
   const revenue = { category: 'system', type: 'Missing revenue entry' };
 
   assert.equal(logic.notificationVisibleToRole(stock, 'Inventory Clerk'), true);
@@ -1718,6 +1720,10 @@ test('notification role visibility excludes unauthorized operational and revenue
   assert.equal(logic.notificationVisibleToRole(reservation, 'Inventory Clerk'), false);
   assert.equal(logic.notificationVisibleToRole(pos, 'Manager'), true);
   assert.equal(logic.notificationVisibleToRole(pos, 'Receptionist'), false);
+  assert.equal(logic.notificationVisibleToRole(outOfStock, 'Chef / Kitchen Staff'), true);
+  assert.equal(logic.notificationVisibleToRole(outOfStock, 'Receptionist'), false);
+  assert.equal(logic.notificationVisibleToRole(cashierEvent, 'Receptionist'), true);
+  assert.equal(logic.notificationVisibleToRole(cashierEvent, 'Inventory Clerk'), false);
   assert.equal(logic.notificationVisibleToRole(revenue, 'Chef / Kitchen Staff'), false);
   assert.equal(logic.notificationVisibleToRole(revenue, 'Receptionist'), false);
 });
@@ -1731,10 +1737,22 @@ test('notification actions are role-safe and point to the intended workflow', ()
     category: 'unresolved',
     action: { view: 'reservations', label: 'View unresolved bookings' }
   };
+  const production = {
+    category: 'production',
+    targetRoles: ['Administrator', 'Manager', 'Chef / Kitchen Staff'],
+    action: { view: 'production', label: 'Open production' }
+  };
+  const waste = {
+    category: 'waste',
+    targetRoles: ['Administrator', 'Manager', 'Chef / Kitchen Staff'],
+    action: { view: 'waste', label: 'Review waste' }
+  };
 
   assert.equal(logic.notificationActionForRole(approval, 'Manager').view, 'approvals');
   assert.equal(logic.notificationActionForRole(approval, 'Receptionist'), null);
   assert.equal(logic.notificationActionForRole(unresolved, 'Receptionist').view, 'reservations');
+  assert.equal(logic.notificationActionForRole(production, 'Chef / Kitchen Staff').view, 'production');
+  assert.equal(logic.notificationActionForRole(waste, 'Chef / Kitchen Staff').view, 'waste');
 });
 
 test('calendar legend and event presentation share accessible colors for every status', () => {

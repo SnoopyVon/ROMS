@@ -1,0 +1,69 @@
+(function initializeRomsRealtime(root) {
+  if (!root.io || !root.supabaseClient) return;
+
+  const realtimeEvents = [
+    'reservation-created',
+    'reservation-approved',
+    'reservation-rejected',
+    'reservation-cancelled',
+    'reservation-completed',
+    'inventory-updated',
+    'low-stock-alert',
+    'out-of-stock-alert',
+    'pos-updated',
+    'shift-opened',
+    'shift-closed',
+    'bill-completed',
+    'large-sale-recorded',
+    'production-started',
+    'production-completed',
+    'production-delayed',
+    'production-target-reached',
+    'high-waste-alert',
+    'deposit-recorded',
+    'notification-created'
+  ];
+  let socket = null;
+
+  function connect(session) {
+    if (!session?.access_token) return disconnect();
+    if (socket) socket.disconnect();
+    socket = root.io(String(root.ROMS_API_BASE_URL || root.location.origin).replace(/\/+$/, ''), {
+      auth: { token: session.access_token },
+      transports: ['websocket', 'polling']
+    });
+
+    realtimeEvents.forEach(event => {
+      socket.on(event, payload => {
+        root.dispatchEvent(new CustomEvent('roms-realtime-event', {
+          detail: { event, payload }
+        }));
+      });
+    });
+  }
+
+  function disconnect() {
+    if (socket) socket.disconnect();
+    socket = null;
+  }
+
+  function publishChange(event, eventType = 'changed', entityId, notificationId) {
+    if (!socket) return false;
+    const payload = { event, eventType };
+    if (typeof entityId === 'string' && entityId) payload.entityId = entityId;
+    if (typeof notificationId === 'string' && notificationId) payload.notificationId = notificationId;
+    socket.emit('publish-change', payload, result => {
+      if (!result?.ok) {
+        console.warn('Socket.IO change notification was not accepted.', result?.error || 'unknown_error');
+      }
+    });
+    return true;
+  }
+
+  root.romsRealtime = { publishChange };
+  root.supabaseClient.auth.getSession().then(({ data }) => connect(data.session));
+  root.supabaseClient.auth.onAuthStateChange((event, session) => {
+    if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') connect(session);
+    if (event === 'SIGNED_OUT') disconnect();
+  });
+})(window);

@@ -58,6 +58,37 @@ const tableForCollection = {
   notifications: 'notifications',
   auditLogs: 'audit_logs'
 };
+const realtimeEventForCollection = Object.freeze({
+  ingredients: 'inventory-updated',
+  inventoryTransactions: 'inventory-updated',
+  inventoryBatches: 'inventory-updated',
+  physicalCounts: 'inventory-updated',
+  wasteLogs: 'inventory-updated',
+  posBills: 'pos-updated',
+  billLines: 'pos-updated',
+  billPayments: 'pos-updated',
+  shifts: 'pos-updated',
+  cashMovements: 'pos-updated',
+  reservationDeposits: 'pos-updated',
+  billApprovals: 'pos-updated'
+});
+
+function publishRealtimeChange(event, eventType = 'changed', entityId) {
+  const publish = window.romsRealtime?.publishChange;
+  if (typeof publish !== 'function') return false;
+  try {
+    return publish(event, eventType, typeof entityId === 'string' ? entityId : undefined);
+  } catch (error) {
+    console.warn(`Socket.IO ${event} notification could not be sent.`, error);
+    return false;
+  }
+}
+
+function publishCollectionChange(collection, eventType = 'changed', entityId) {
+  const event = realtimeEventForCollection[collection];
+  if (!event) return;
+  publishRealtimeChange(event, eventType, entityId);
+}
 
 function rememberVersion(collection, id, updatedAt) {
   if (updatedAt) recordVersions.set(`${collection}:${id}`, updatedAt);
@@ -1131,9 +1162,11 @@ window.supabaseRecord = {
       );
       throwIfError(error);
       if (data?.updated_at) rememberVersion(collection, record.id, data.updated_at);
-      return data?.ingredient_id
+      const saved = data?.ingredient_id
         ? mapDatabaseRecord(collection, data)
         : { ...record, updatedAt: data?.updated_at || record.updatedAt };
+      publishCollectionChange(collection, 'waste-recorded', record.id);
+      return saved;
     }
     if (collection === 'preparedFoodWasteLogs') {
       const { data, error } = await withSaveTimeout(
@@ -1141,7 +1174,9 @@ window.supabaseRecord = {
         'Prepared-food waste save'
       );
       throwIfError(error);
-      return data?.id ? mapDatabaseRecord(collection, data) : record;
+      const saved = data?.id ? mapDatabaseRecord(collection, data) : record;
+      publishCollectionChange(collection, 'waste-recorded', record.id);
+      return saved;
     }
     const dateColumn = {
       inventoryTransactions: 'transaction_date', productionLogs: 'production_date',
@@ -1164,7 +1199,9 @@ window.supabaseRecord = {
       );
       throwIfError(error);
       if (data?.updated_at) rememberVersion(collection, record.id, data.updated_at);
-      return data ? mapDatabaseRecord(collection, data) : record;
+      const saved = data ? mapDatabaseRecord(collection, data) : record;
+      publishCollectionChange(collection, 'updated', record.id);
+      return saved;
     }
     if (collection === 'recipes') {
       if (version == null && storedVersion) throw new Error('This recipe changed in another session. Reload the page before saving your change.');
@@ -1183,7 +1220,9 @@ window.supabaseRecord = {
       );
       throwIfError(error);
       if (data?.updated_at) rememberVersion(collection, record.id, data.updated_at);
-      return data ? mapDatabaseRecord(collection, data) : record;
+      const saved = data ? mapDatabaseRecord(collection, data) : record;
+      publishCollectionChange(collection, 'updated', record.id);
+      return saved;
     }
     if (version) {
       result = await withSaveTimeout(signal => abortableRequest(
@@ -1201,6 +1240,7 @@ window.supabaseRecord = {
       throwIfError(result.error);
     }
     rememberVersion(collection, record.id, result.data.updated_at);
+    publishCollectionChange(collection, 'updated', record.id);
     return { ...record, updatedAt: result.data.updated_at };
   },
   async remove(collection, recordId, expectedVersion) {
@@ -1216,22 +1256,38 @@ window.supabaseRecord = {
     throwIfError(error);
     if (!data?.length) throw new Error('This record changed or is no longer available. Reload the page and try again.');
     recordVersions.delete(`${collection}:${recordId}`);
+    publishCollectionChange(collection, 'deleted', recordId);
   },
   async submitPublicReservation(payload) {
-    const { data, error } = await window.supabaseClient.rpc('public_create_reservation', {
-      payload: {
-        ...payload,
-        reservation_date: payload.date,
-        reservation_time: payload.time,
-        package_charge_item_id: payload.packageChargeItemId || null,
-        package_unit_price: payload.packageUnitPrice ?? null,
-        adults: payload.adults ?? payload.guests,
-        senior_pwd_count: payload.seniorPwdCount ?? payload.senior_pwd_count ?? 0,
-        children: payload.children ?? 0
-      }
-    });
-    throwIfError(error);
-    return data;
+    const apiBaseUrl = String(window.ROMS_API_BASE_URL || '').replace(/\/+$/, '');
+    if (!apiBaseUrl) throw new Error('The ROMS reservation API is not configured.');
+
+    let response;
+    try {
+      response = await fetch(`${apiBaseUrl}/api/reservations`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+    } catch {
+      throw new Error('Could not reach the reservation API. Start the ROMS backend and try again.');
+    }
+
+    let result;
+    try {
+      result = await response.json();
+    } catch {
+      throw new Error('The reservation API returned an invalid response.');
+    }
+    if (!response.ok) {
+      throw new Error(typeof result?.error === 'string'
+        ? result.error
+        : 'The reservation could not be submitted.');
+    }
+    if (typeof result?.reference !== 'string' || !result.reference.trim()) {
+      throw new Error('The reservation API did not return a reservation reference.');
+    }
+    return { reference: result.reference };
   },
   async listPublicReservationPackages() {
     const { data, error } = await window.supabaseClient.rpc('public_list_reservation_packages');
@@ -1335,6 +1391,7 @@ window.supabaseRecord = {
       'Delivery save'
     );
     throwIfError(error);
+    publishRealtimeChange('inventory-updated', 'received');
     return data;
   },
   async getExpectedCovers(serviceDate, mealPeriod) {
@@ -1376,7 +1433,11 @@ window.supabaseRecord = {
       batch_ids: batchIds
     });
     throwIfError(error);
-    return data || [];
+    const batches = data || [];
+    if (batches.length) {
+      publishRealtimeChange('inventory-updated', 'production-consumed');
+    }
+    return batches;
   },
   async loadProductionHistory(startDate, endDate) {
     const { data, error } = await window.supabaseClient.rpc('costtrack_load_production_history', {
@@ -1436,6 +1497,7 @@ window.supabaseRecord = {
       });
       const { data, error } = await Promise.race([request, timeout]);
       throwIfError(error);
+      publishRealtimeChange('pos-updated', 'bill-saved', data?.bill?.id || payload.billId || undefined);
       return data;
     } catch (error) {
       if (timedOut) {
@@ -1473,6 +1535,7 @@ window.supabaseRecord = {
       });
       const { data, error } = await Promise.race([request, timeout]);
       throwIfError(error);
+      publishRealtimeChange('pos-updated', 'created');
       return data;
     } catch (error) {
       if (timedOut) {
@@ -1502,6 +1565,7 @@ window.supabaseRecord = {
       });
       const { data, error } = await Promise.race([request, timeout]);
       throwIfError(error);
+      publishRealtimeChange('pos-updated', 'bill-closed', billId);
       return data;
     } catch (error) {
       if (timedOut) {
@@ -1576,6 +1640,7 @@ window.supabaseRecord = {
       });
       const { data, error } = await Promise.race([request, timeout]);
       throwIfError(error);
+      publishRealtimeChange('pos-updated', 'booking-resolved', reservationId);
       return data;
     } catch (error) {
       if (timedOut) {
@@ -1595,6 +1660,7 @@ window.supabaseRecord = {
       'Void request'
     );
     throwIfError(error);
+    publishRealtimeChange('pos-updated', 'approval-updated', billId);
     return data;
   },
   async posDecideBillApproval(approvalId, decision, reason) {
@@ -1607,6 +1673,7 @@ window.supabaseRecord = {
       'Approval save'
     );
     throwIfError(error);
+    publishRealtimeChange('pos-updated', 'approval-updated', approvalId);
     return data;
   },
   async posOpenShift(openingCash, notes) {
@@ -1617,6 +1684,7 @@ window.supabaseRecord = {
       'Shift save'
     );
     throwIfError(error);
+    publishRealtimeChange('pos-updated', 'shift-opened', data?.shift?.id);
     return data;
   },
   async posShiftSummary(shiftId) {
@@ -1634,6 +1702,11 @@ window.supabaseRecord = {
       'Shift close'
     );
     throwIfError(error);
+    if (data?.blocked) {
+      publishRealtimeChange('pos-updated', 'changed', shiftId);
+    } else {
+      publishRealtimeChange('pos-updated', 'shift-closed', shiftId);
+    }
     return data;
   },
   async posRecordCashMovement(shiftId, movementType, amount, reason, idempotencyKey) {
@@ -1645,6 +1718,7 @@ window.supabaseRecord = {
       'Cash movement save'
     );
     throwIfError(error);
+    publishRealtimeChange('pos-updated', 'cash-recorded', shiftId);
     return data;
   },
   async posRecordReservationDeposit(reservationId, amount, notes, idempotencyKey) {
@@ -1656,6 +1730,7 @@ window.supabaseRecord = {
       'Deposit save'
     );
     throwIfError(error);
+    publishRealtimeChange('pos-updated', 'deposit-recorded', reservationId);
     return data;
   },
   async posReservationDepositDecision(depositId, decision, reason) {
@@ -1666,6 +1741,7 @@ window.supabaseRecord = {
       'Deposit action'
     );
     throwIfError(error);
+    publishRealtimeChange('pos-updated', 'deposit-updated', depositId);
     return data;
   },
   async posReservationDepositHistory(reservationId) {

@@ -6,11 +6,12 @@ const vm = require('node:vm');
 
 const configSource = fs.readFileSync(path.join(__dirname, 'frontend', 'supabase-config.js'), 'utf8');
 
-function loadSupabaseRecord(rpc, clientOverrides = {}, hash = '') {
+function loadSupabaseRecord(rpc, clientOverrides = {}, hash = '', fetchImpl = async () => {}, realtimePublisher) {
   const timers = new Map();
   let nextTimerId = 0;
   const mockWindow = {
     location: { hash },
+    ROMS_API_BASE_URL: 'http://localhost:3000/',
     setTimeout(callback, delay) {
       assert.equal(delay, 15000);
       const id = ++nextTimerId;
@@ -26,10 +27,14 @@ function loadSupabaseRecord(rpc, clientOverrides = {}, hash = '') {
       }
     }
   };
+  if (realtimePublisher) {
+    mockWindow.romsRealtime = { publishChange: realtimePublisher };
+  }
   vm.runInNewContext(configSource, {
     window: mockWindow,
     AbortController,
     URLSearchParams,
+    fetch: fetchImpl,
     crypto: { randomUUID: () => '8a7fbe8e-ec7e-41f2-9fb5-b7d77fca347c' }
   });
   return {
@@ -455,6 +460,103 @@ test('prepared-food waste saves through its stock-neutral RPC and maps the retur
   assert.equal(saved.date, '2026-11-18');
 });
 
+test('inventory receiving publishes a minimal change signal only after the RPC succeeds', async () => {
+  const events = [];
+  const { record } = loadSupabaseRecord(
+    () => Promise.resolve({ data: { received: true }, error: null }),
+    {},
+    '',
+    async () => {},
+    (...event) => events.push(event)
+  );
+
+  const result = await record.receiveDelivery({
+    supplierName: 'Supplier',
+    invoiceNumber: 'INV-1',
+    invoiceDate: '2026-11-18',
+    receivedDate: '2026-11-18',
+    lines: []
+  });
+
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), { received: true });
+  assert.deepEqual(JSON.parse(JSON.stringify(events)), [
+    ['inventory-updated', 'received', null]
+  ]);
+});
+
+test('failed inventory operations do not publish realtime change signals', async () => {
+  const events = [];
+  const { record } = loadSupabaseRecord(
+    () => Promise.resolve({ data: null, error: { message: 'write failed' } }),
+    {},
+    '',
+    async () => {},
+    (...event) => events.push(event)
+  );
+
+  await assert.rejects(record.receiveDelivery({
+    supplierName: 'Supplier',
+    invoiceNumber: 'INV-1',
+    invoiceDate: '2026-11-18',
+    receivedDate: '2026-11-18',
+    lines: []
+  }), /write failed/);
+  assert.deepEqual(events, []);
+});
+
+test('production batch start publishes its inventory change signal after success', async () => {
+  const events = [];
+  let call;
+  const { record } = loadSupabaseRecord(
+    (name, args) => {
+      call = { name, args };
+      return Promise.resolve({ data: [{ id: 'batch-1' }], error: null });
+    },
+    {},
+    '',
+    async () => {},
+    (...event) => events.push(event)
+  );
+
+  const batches = await record.startProductionBatches('recipe-1', '2026-11-18', ['batch-1']);
+
+  assert.equal(call.name, 'costtrack_start_production_batches');
+  assert.deepEqual(JSON.parse(JSON.stringify(call.args)), {
+    recipe_id_value: 'recipe-1',
+    service_date_value: '2026-11-18',
+    batch_ids: ['batch-1']
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(batches)), [{ id: 'batch-1' }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(events)), [
+    ['inventory-updated', 'production-consumed', null]
+  ]);
+});
+
+test('opening and closing shifts publish targeted POS status signals with the shift ID', async () => {
+  const events = [];
+  let nextShift = { id: 'shift-1' };
+  const { record } = loadSupabaseRecord(
+    name => Promise.resolve({
+      data: name === 'pos_open_shift'
+        ? { shift: nextShift }
+        : { shift: { id: 'shift-1', status: 'Closed' } },
+      error: null
+    }),
+    {},
+    '',
+    async () => {},
+    (...event) => events.push(event)
+  );
+
+  await record.posOpenShift(100, 'Opening');
+  await record.posCloseShift('shift-1', 105, 'Closing');
+
+  assert.deepEqual(JSON.parse(JSON.stringify(events)), [
+    ['pos-updated', 'shift-opened', 'shift-1'],
+    ['pos-updated', 'shift-closed', 'shift-1']
+  ]);
+});
+
 test('posSaveBill aborts and rejects a pending RPC after 15 seconds', async () => {
   let signal;
   const { record, timers } = loadSupabaseRecord(() => ({
@@ -572,14 +674,16 @@ test('reservation mapping preserves details and guest counts in both directions'
   assert.equal(inserted.package_override_reason, 'Approved event exception');
 });
 
-test('public reservation RPC receives categorized counts and the calculated guest total', async () => {
-  let call;
-  const { record } = loadSupabaseRecord((name, args) => {
-    call = { name, args };
-    return Promise.resolve({ data: 'RSV-1', error: null });
+test('public reservation submission calls Express with the reservation form payload', async () => {
+  let request;
+  const { record } = loadSupabaseRecord(() => {
+    throw new Error('Public reservation submission must use the Express API.');
+  }, {}, '', async (url, options) => {
+    request = { url, options };
+    return { ok: true, json: async () => ({ reference: 'RSV-1' }) };
   });
 
-  assert.equal(await record.submitPublicReservation({
+  assert.deepEqual(JSON.parse(JSON.stringify(await record.submitPublicReservation({
     name: 'Juan Dela Cruz',
     email: 'test@example.com',
     phone: '09123456789',
@@ -593,21 +697,42 @@ test('public reservation RPC receives categorized counts and the calculated gues
     request: 'Window seat near the garden',
     packageChargeItemId: 'package-a-id',
     packageUnitPrice: 0
-  }), 'RSV-1');
-  assert.equal(call.name, 'public_create_reservation');
-  assert.equal(call.args.payload.name, 'Juan Dela Cruz');
-  assert.equal(call.args.payload.email, 'test@example.com');
-  assert.equal(call.args.payload.phone, '09123456789');
-  assert.equal(call.args.payload.occasion, 'Birthday');
-  assert.equal(call.args.payload.request, 'Window seat near the garden');
-  assert.equal(call.args.payload.package_charge_item_id, 'package-a-id');
-  assert.equal(call.args.payload.package_unit_price, 0);
-  assert.equal(call.args.payload.adults, 2);
-  assert.equal(call.args.payload.senior_pwd_count, 1);
-  assert.equal(call.args.payload.children, 2);
-  assert.equal(call.args.payload.guests, 5);
-  assert.equal(call.args.payload.reservation_date, '2026-11-25');
-  assert.equal(call.args.payload.reservation_time, '11:00 AM');
+  }))), { reference: 'RSV-1' });
+  assert.equal(request.url, 'http://localhost:3000/api/reservations');
+  assert.equal(request.options.method, 'POST');
+  assert.equal(request.options.headers['Content-Type'], 'application/json');
+  assert.deepEqual(JSON.parse(request.options.body), {
+    name: 'Juan Dela Cruz',
+    email: 'test@example.com',
+    phone: '09123456789',
+    date: '2026-11-25',
+    time: '11:00 AM',
+    adults: 2,
+    seniorPwdCount: 1,
+    children: 2,
+    guests: 5,
+    occasion: 'Birthday',
+    request: 'Window seat near the garden',
+    packageChargeItemId: 'package-a-id',
+    packageUnitPrice: 0
+  });
+});
+
+test('public reservation submission surfaces Express validation messages', async () => {
+  const { record } = loadSupabaseRecord(() => ({}), {}, '', async () => ({
+    ok: false,
+    json: async () => ({ error: 'A valid phone number is required' })
+  }));
+
+  await assert.rejects(
+    record.submitPublicReservation({
+      name: 'Guest',
+      date: '2026-11-25',
+      time: '11:00 AM',
+      adults: 1
+    }),
+    { message: 'A valid phone number is required' }
+  );
 });
 
 test('public reservation package listing uses the restricted catalog RPC and maps prices', async () => {
@@ -629,11 +754,11 @@ test('public reservation package listing uses the restricted catalog RPC and map
   assert.equal(call.args, undefined);
 });
 
-test('public reservation RPC preserves large categorized guest totals without capping them at six', async () => {
+test('public reservation submission preserves large categorized guest totals', async () => {
   const calls = [];
-  const { record } = loadSupabaseRecord((name, args) => {
-    calls.push({ name, payload: args.payload });
-    return Promise.resolve({ data: `RSV-${calls.length}`, error: null });
+  const { record } = loadSupabaseRecord(() => ({}), {}, '', async (url, options) => {
+    calls.push({ url, payload: JSON.parse(options.body) });
+    return { ok: true, json: async () => ({ reference: `RSV-${calls.length}` }) };
   });
   const examples = [
     { adults: 7, seniorPwdCount: 0, children: 0, guests: 7 },
@@ -649,11 +774,9 @@ test('public reservation RPC preserves large categorized guest totals without ca
       time: '11:00 AM',
       ...counts
     });
-    assert.equal(calls[index].name, 'public_create_reservation');
+    assert.equal(calls[index].url, 'http://localhost:3000/api/reservations');
     assert.equal(calls[index].payload.guests, counts.guests);
-    assert.equal(calls[index].payload.senior_pwd_count, counts.seniorPwdCount);
-    assert.equal(calls[index].payload.package_charge_item_id, null);
-    assert.equal(calls[index].payload.package_unit_price, null);
+    assert.equal(calls[index].payload.seniorPwdCount, counts.seniorPwdCount);
   }
 });
 
@@ -680,14 +803,18 @@ test('reservation reference email invokes the server function with only its look
 
 test('posSaveBill returns a successful RPC response without waiting for its timeout', async () => {
   const expected = { bill: { id: 'bill-1' } };
+  const events = [];
   const { record, timers } = loadSupabaseRecord(() => ({
     abortSignal() {
       return Promise.resolve({ data: expected, error: null });
     }
-  }));
+  }), {}, '', async () => {}, (...event) => events.push(event));
 
   assert.equal(await record.posSaveBill({}), expected);
   assert.equal(timers.size, 0);
+  assert.deepEqual(JSON.parse(JSON.stringify(events)), [
+    ['pos-updated', 'bill-saved', 'bill-1']
+  ]);
 });
 
 test('recipe mapping preserves the legacy price for older save RPCs', async () => {
@@ -861,15 +988,22 @@ test('production log mapping retains its immutable cost snapshot', () => {
 
 test('posCloseBill sends the bill, tender, and idempotency key and clears its timeout', async () => {
   let call;
+  const events = [];
   const expected = { bill: { id: 'bill-1', status: 'Closed' } };
-  const { record, timers } = loadSupabaseRecord((name, args) => {
-    call = { name, args };
-    return {
-      abortSignal() {
-        return Promise.resolve({ data: expected, error: null });
-      }
-    };
-  });
+  const { record, timers } = loadSupabaseRecord(
+    (name, args) => {
+      call = { name, args };
+      return {
+        abortSignal() {
+          return Promise.resolve({ data: expected, error: null });
+        }
+      };
+    },
+    {},
+    '',
+    async () => {},
+    (...event) => events.push(event)
+  );
 
   assert.equal(await record.posCloseBill('bill-1', 1496, 'same-payment-key'), expected);
   assert.equal(call.name, 'pos_close_bill_phase3');
@@ -877,6 +1011,9 @@ test('posCloseBill sends the bill, tender, and idempotency key and clears its ti
   assert.equal(call.args.p_tendered_amount, 1496);
   assert.equal(call.args.p_idempotency_key, 'same-payment-key');
   assert.equal(timers.size, 0);
+  assert.deepEqual(JSON.parse(JSON.stringify(events)), [
+    ['pos-updated', 'bill-closed', 'bill-1']
+  ]);
 });
 
 test('posCloseBill aborts and reports when the RPC does not respond within 15 seconds', async () => {
