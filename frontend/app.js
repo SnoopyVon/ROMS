@@ -13,11 +13,15 @@ const state = {
   notificationCenterFilter: 'All',
   notificationCenterQuery: '',
   notificationCenterPage: 1,
+  notificationCenterCategory: 'All',
+  notificationCenterSeverity: 'All',
+  notificationCenterStatus: 'All',
   sidebarFlyoutGroup: null,
   paletteItems: [],
   paletteSelection: 0,
   focusPageAfterNavigation: false,
   notificationReadKeys: [],
+  notificationResolvedKeys: [],
   notificationViewAll: false,
   notificationMarkingRead: false,
   productOnboarding: null
@@ -213,9 +217,9 @@ function persistReservationFilters() {
 const roleAccess = {
   'Administrator': ['dashboard', 'notifications', 'activity-logs', 'ingredients', 'receiving', 'recipes', 'production', 'waste', 'reports', 'rates', 'users', 'reservations', 'calendar', 'tables', 'cashier', 'shifts', 'approvals', 'charge-catalog'],
   'Manager': ['dashboard', 'notifications', 'activity-logs', 'ingredients', 'receiving', 'recipes', 'production', 'waste', 'reports', 'rates', 'reservations', 'calendar', 'tables', 'cashier', 'shifts', 'approvals', 'charge-catalog'],
-  'Inventory Clerk': ['dashboard', 'notifications', 'activity-logs', 'ingredients', 'receiving', 'reports'],
-  'Chef / Kitchen Staff': ['dashboard', 'notifications', 'activity-logs', 'recipes', 'production', 'waste', 'reports'],
-  'Receptionist': ['dashboard', 'notifications', 'activity-logs', 'reservations', 'calendar', 'tables', 'cashier', 'shifts', 'approvals']
+  'Inventory Clerk': ['dashboard', 'activity-logs', 'ingredients', 'receiving', 'reports'],
+  'Chef / Kitchen Staff': ['dashboard', 'activity-logs', 'recipes', 'production', 'waste', 'reports'],
+  'Receptionist': ['dashboard', 'activity-logs', 'reservations', 'calendar', 'tables', 'cashier', 'shifts', 'approvals']
 };
 const canAccess = view => Boolean(roleAccess[state.role]?.includes(view));
 const canAccessRevenue = () => ['Administrator', 'Manager'].includes(state.role);
@@ -1022,6 +1026,14 @@ async function refreshRealtimeCollection(table, payload) {
     const changed = payload?.new || payload?.old;
     if (!state.user || changed?.target_role !== state.role) return;
     state.notificationReadKeys = await window.supabaseRecord.notificationReadKeys();
+    if (['Administrator', 'Manager'].includes(state.role)) {
+      try {
+        state.notificationResolvedKeys = await window.supabaseRecord.notificationResolvedKeys();
+      } catch (error) {
+        console.warn('Resolved notification state is unavailable until the notification migration is applied.', error);
+        state.notificationResolvedKeys = [];
+      }
+    }
     if (state.view === 'notifications') render();
     else refreshLiveNotificationUI();
     return;
@@ -1208,7 +1220,7 @@ const sidebarGroups = [
   { id: 'inventory', label: 'Inventory', icon: 'boxes', items: [['ingredients', 'package', 'Ingredients'], ['receiving', 'package-plus', 'Ingredients + Receiving']] },
   { id: 'production', label: 'Kitchen Operations', icon: 'chef-hat', items: [['recipes', 'book', 'Recipes'], ['production', 'chef-hat', 'Production Board'], ['waste', 'trash', 'Waste Logs']] },
   { id: 'revenue-management', label: 'Revenue Management', icon: 'chart', items: [['charge-catalog', 'package', 'Pricing & Billing Setup']] },
-  { id: 'analytics', label: 'Analytics & Reports', icon: 'chart', items: [['reports', 'chart', 'Reports & analytics']] },
+  { id: 'analytics', label: 'Analytics & Reports', icon: 'chart', items: [['reports', 'chart', 'Reports & analytics'], ['notifications', 'bell', 'Notification Center']] },
   { id: 'system', label: 'System Management', icon: 'users', items: [['activity-logs', 'clipboard-check', 'Activity Log'], ['users', 'users', 'User Management']] }
 ];
 
@@ -1382,14 +1394,10 @@ function notificationCenterCategory(alert) {
   const type = String(alert.type || alert.title || '').toLowerCase();
   if (['reservation', 'unresolved'].includes(category) || type.includes('reservation') || type.includes('booking')) return 'Reservations';
   if (['stock', 'expiry', 'inventory'].includes(category) || type.includes('stock') || type.includes('inventory') || type.includes('product')) return 'Inventory';
-  if (['pos', 'production', 'waste'].includes(category)
-    || type.includes('approval') || type.includes('bill') || type.includes('shift')
-    || type.includes('discount') || type.includes('production') || type.includes('waste')) {
-    if (type.includes('approval')) return 'Approvals';
-    return 'Operations';
-  }
-  if (type.includes('user') || type.includes('invitation') || type.includes('role') || type.includes('account') || type.includes('deactivated')) return 'Users';
-  if (['system', 'warning', 'error'].includes(category) || type.includes('error') || type.includes('warning')) return 'System';
+  if (['production'].includes(category) || type.includes('production')) return 'Production';
+  if (['waste'].includes(category) || type.includes('waste')) return 'Waste';
+  if (['pos'].includes(category) || type.includes('approval') || type.includes('bill') || type.includes('shift') || type.includes('sale')) return 'POS';
+  if (['system', 'warning', 'error'].includes(category) || type.includes('automation') || type.includes('error') || type.includes('warning') || type.includes('user') || type.includes('invitation')) return 'System';
   return 'System';
 }
 
@@ -1427,7 +1435,14 @@ function notificationCenterItems() {
 
   all('notifications').forEach(item => {
     const alert = generalNotificationAlert(item);
-    if (!alerts.has(alert.key)) alerts.set(alert.key, { ...alert, isRead: item.isRead });
+    const resolvedKeys = new Set(state.notificationResolvedKeys.map(entry =>
+      typeof entry === 'string' ? entry : entry.key
+    ));
+    if (!alerts.has(alert.key)) alerts.set(alert.key, {
+      ...alert,
+      isRead: item.isRead,
+      isResolved: item.isResolved || resolvedKeys.has(alert.key) || resolvedKeys.has(`system:${item.id}`)
+    });
   });
 
   all('reservations').forEach(item => {
@@ -1457,17 +1472,27 @@ function notificationCenterItems() {
 }
 
 function notificationCenterPage() {
-  const filters = ['All', 'Unread', 'Reservations', 'Inventory', 'Approvals', 'Users', 'Operations', 'System'];
   let items = notificationCenterItems();
-  if (state.notificationCenterFilter === 'Unread') {
+
+  if (state.notificationCenterStatus === 'Unread') {
     items = items.filter(item => !item.isRead);
-  } else if (state.notificationCenterFilter !== 'All') {
-    items = items.filter(item => notificationCenterCategory(item) === state.notificationCenterFilter);
+  } else if (state.notificationCenterStatus === 'Read') {
+    items = items.filter(item => item.isRead && !item.isResolved);
+  } else if (state.notificationCenterStatus === 'Resolved') {
+    items = items.filter(item => item.isResolved);
+  }
+  if (state.notificationCenterCategory !== 'All') {
+    items = items.filter(item => notificationCenterCategory(item) === state.notificationCenterCategory);
+  }
+  if (state.notificationCenterSeverity !== 'All') {
+    const severity = state.notificationCenterSeverity === 'Information' ? 'info' : state.notificationCenterSeverity.toLowerCase();
+    items = items.filter(item => String(item.severity || 'info').toLowerCase() === severity);
   }
   const query = state.notificationCenterQuery.trim().toLowerCase();
   if (query) {
     items = items.filter(item =>
-      `${item.title || ''} ${item.detail || ''} ${notificationCenterCategory(item)}`.toLowerCase().includes(query)
+      `${item.title || ''} ${item.detail || ''} ${item.type || ''} ${notificationCenterCategory(item)}`
+        .toLowerCase().includes(query)
     );
   }
   const pageSize = 10;
@@ -1475,19 +1500,36 @@ function notificationCenterPage() {
   state.notificationCenterPage = Math.min(Math.max(1, Number(state.notificationCenterPage || 1)), pageCount);
   const start = (state.notificationCenterPage - 1) * pageSize;
   const visible = items.slice(start, start + pageSize);
-  const unreadCount = notificationCenterItems().filter(item => !item.isRead).length;
+  const allItems = notificationCenterItems();
+  const unreadCount = allItems.filter(item => !item.isRead).length;
+  const criticalCount = allItems.filter(item => !item.isResolved && item.severity === 'critical').length;
+  const warningCount = allItems.filter(item => !item.isResolved && item.severity === 'warning').length;
+  const today = manilaBusinessToday();
+  const resolvedTodayCount = allItems.filter(item => item.isResolved
+    && String(item.resolvedAt || '').slice(0, 10) === today).length
+    + state.notificationResolvedKeys.filter(entry =>
+      typeof entry === 'object' && entry.resolvedAt
+      && String(entry.resolvedAt).slice(0, 10) === today
+    ).length;
   const cards = visible.map(item => {
     const category = notificationCenterCategory(item);
     const categoryClass = category.toLowerCase();
     const timestamp = item.createdAt ? formatOperationalDateTime(item.createdAt) : 'Time unavailable';
+    const severity = String(item.severity || 'info').toLowerCase();
+    const severityLabel = severity === 'critical' ? 'Critical' : severity === 'warning' ? 'Warning' : 'Information';
     return `<article class="notification-center-card ${item.isRead ? 'is-read' : 'is-unread'}">
       <button type="button" class="notification-center-main" data-notification-key="${esc(item.key)}" aria-label="${esc(item.isRead ? 'Open read notification' : 'Open unread notification')}: ${esc(item.title)}">
         <span class="notification-center-category category-${esc(categoryClass)}">${esc(category)}</span>
-        <span class="notification-center-status ${item.isRead ? 'is-read' : 'is-unread'}">${item.isRead ? 'Read' : 'Unread'}</span>
+        <span class="notification-severity severity-${esc(severity)}">${esc(severityLabel)}</span>
         <strong>${esc(item.title)}</strong>
         <p>${esc(item.detail)}</p>
         <time>${esc(timestamp)}</time>
       </button>
+      <div class="notification-center-actions">
+        ${item.action ? `<button type="button" class="text-btn" data-notification-open="${esc(item.key)}">View related record</button>` : ''}
+        <button type="button" class="ghost-btn compact-btn" data-notification-read="${esc(item.key)}">${item.isRead ? 'Mark unread' : 'Mark read'}</button>
+        ${item.isResolved ? '' : `<button type="button" class="ghost-btn compact-btn" data-notification-resolve="${esc(item.key)}">Resolve</button>`}
+      </div>
     </article>`;
   }).join('');
   const pagination = pageCount > 1
@@ -1496,15 +1538,32 @@ function notificationCenterPage() {
       return `<button type="button" class="${page === state.notificationCenterPage ? 'active' : ''}" data-notification-center-page="${page}" ${page === state.notificationCenterPage ? 'aria-current="page"' : ''}>${page}</button>`;
     }).join('')}</nav>`
     : '';
-  return `${pageHeader('System', 'Notifications', 'Review, filter, search, and manage notification history.', `<button type="button" class="ghost-btn" data-notification-center-mark-all ${!unreadCount ? 'disabled' : ''}>Mark all read</button>`)}
+  const categoryFilters = ['All', 'Inventory', 'Reservations', 'Production', 'Waste', 'POS', 'System'];
+  const severityFilters = ['All', 'Critical', 'Warning', 'Information'];
+  const statusFilters = ['All', 'Unread', 'Read', 'Resolved'];
+  return `${pageHeader('Analytics & Reports', 'Notification Center', 'Monitor, search, and resolve operational alerts and business events.', `<button type="button" class="ghost-btn" data-notification-center-mark-all ${!unreadCount ? 'disabled' : ''}>Mark all read</button>`)}
     <section class="notification-center-page">
+      <div class="notification-summary-cards">
+        <article><small>Unread notifications</small><strong>${unreadCount}</strong></article>
+        <article class="is-critical"><small>Critical alerts</small><strong>${criticalCount}</strong></article>
+        <article class="is-warning"><small>Warnings</small><strong>${warningCount}</strong></article>
+        <article class="is-resolved"><small>Resolved today</small><strong>${resolvedTodayCount}</strong></article>
+      </div>
       <div class="notification-center-toolbar">
-        <label>Search<input type="search" value="${esc(state.notificationCenterQuery)}" data-notification-center-search placeholder="Search notification title or details" aria-label="Search notifications"></label>
+        <label>Search<input type="search" value="${esc(state.notificationCenterQuery)}" data-notification-center-search placeholder="Search title, message, or notification type" aria-label="Search notifications"></label>
         <span class="notification-center-unread">${unreadCount} unread</span>
       </div>
-      <div class="notification-center-filters" role="group" aria-label="Filter notifications">${filters.map(filter =>
-        `<button type="button" class="${state.notificationCenterFilter === filter ? 'active' : ''}" data-notification-center-filter="${esc(filter)}" ${state.notificationCenterFilter === filter ? 'aria-pressed="true"' : 'aria-pressed="false"'}>${esc(filter)}</button>`
-      ).join('')}</div>
+      <div class="notification-filter-groups">
+        <div class="notification-center-filters" role="group" aria-label="Filter by category">${categoryFilters.map(filter =>
+          `<button type="button" class="${state.notificationCenterCategory === filter ? 'active' : ''}" data-notification-center-category="${esc(filter)}" aria-pressed="${state.notificationCenterCategory === filter}">${esc(filter)}</button>`
+        ).join('')}</div>
+        <div class="notification-center-filters" role="group" aria-label="Filter by severity">${severityFilters.map(filter =>
+          `<button type="button" class="${state.notificationCenterSeverity === filter ? 'active' : ''}" data-notification-center-severity="${esc(filter)}" aria-pressed="${state.notificationCenterSeverity === filter}">${esc(filter)}</button>`
+        ).join('')}</div>
+        <div class="notification-center-filters" role="group" aria-label="Filter by status">${statusFilters.map(filter =>
+          `<button type="button" class="${state.notificationCenterStatus === filter ? 'active' : ''}" data-notification-center-status="${esc(filter)}" aria-pressed="${state.notificationCenterStatus === filter}">${esc(filter)}</button>`
+        ).join('')}</div>
+      </div>
       <div class="notification-center-list">${cards || '<div class="empty-table"><strong>No notifications found</strong><small>Try another search or filter.</small></div>'}</div>
       ${pagination}
     </section>`;
@@ -1616,6 +1675,8 @@ function generalNotificationAlert(item) {
     createdAt: item.createdAt,
     targetRoles: item.targetRoles,
     isRead: item.isRead,
+    isResolved: item.isResolved,
+    resolvedAt: item.resolvedAt,
     action
   };
 }
@@ -1758,7 +1819,7 @@ function renderNotifications() {
   const alerts = activeNotifications();
   const unread = alerts.filter(item => !item.isRead);
   const count = window.CostTrackLogic.notificationUnreadCount(alerts);
-  const visible = state.notificationViewAll ? alerts : unread;
+  const visible = (state.notificationViewAll ? alerts : unread).slice(0, 5);
   const list = visible.map(alert => `<button type="button" role="menuitem" class="notification-item ${alert.isRead ? 'is-read' : 'is-unread'} severity-${esc(alert.severity)}" data-notification-key="${esc(alert.key)}">
       <span class="notification-icon">${shellIcon(alert.severity === 'info' ? 'check' : 'alert')}</span>
       <span class="notification-copy"><strong>${esc(alert.title)}</strong><span>${esc(alert.detail)}</span><small>${esc(window.CostTrackLogic.formatNotificationRelativeTime(alert.createdAt))}</small></span>
@@ -1841,6 +1902,26 @@ function applyReadNotificationKeys(keys) {
   collectionState.posNotifications = all('posNotifications').map(item =>
     keys.includes(`pos:${item.id}`) ? { ...item, readAt: item.readAt || readAt } : item
   );
+}
+
+function applyUnreadNotificationKeys(keys) {
+  state.notificationReadKeys = (state.notificationReadKeys || []).filter(key => !keys.includes(key));
+  collectionState.posNotifications = all('posNotifications').map(item =>
+    keys.includes(`pos:${item.id}`) ? { ...item, readAt: null } : item
+  );
+}
+
+async function resolveNotificationKeys(keys) {
+  if (!keys.length) return;
+  await window.supabaseRecord.resolveNotifications(keys);
+  const resolvedAt = new Date().toISOString();
+  state.notificationResolvedKeys = [
+    ...(state.notificationResolvedKeys || []).filter(entry => !keys.includes(typeof entry === 'string' ? entry : entry.key)),
+    ...keys.map(key => ({ key, resolvedAt }))
+  ];
+  toast('Notification resolved.');
+  if (state.view === 'notifications') render();
+  else rerenderNotificationPopover(true);
 }
 
 async function markAllNotificationsRead() {
@@ -12997,6 +13078,16 @@ async function syncWithSupabase() {
   } catch (error) {
     throw new Error(`Notification state could not be loaded: ${error.message}`);
   }
+  if (['Administrator', 'Manager'].includes(state.role)) {
+    try {
+      state.notificationResolvedKeys = await window.supabaseRecord.notificationResolvedKeys();
+    } catch (error) {
+      console.warn('Resolved notification state is unavailable until the notification migration is applied.', error);
+      state.notificationResolvedKeys = [];
+    }
+  } else {
+    state.notificationResolvedKeys = [];
+  }
   if (collections.includes('ingredients')) {
     try {
       productCategoryOptions = await window.supabaseRecord.loadProductCategories();
@@ -13077,6 +13168,7 @@ async function signOutCurrentUser({ force = false } = {}) {
   resetUserInviteHistory();
   state.unresolvedBookings = { rows: [], loading: false, loaded: false, error: '' };
   state.notificationReadKeys = [];
+  state.notificationResolvedKeys = [];
   state.notificationViewAll = false;
   state.notificationMarkingRead = false;
   lastSavedAt = null;
@@ -13113,8 +13205,14 @@ document.addEventListener('click', event => {
   const notificationMarkAll = target.closest('[data-notification-mark-all]');
   const notificationViewAll = target.closest('[data-notification-view-all]');
   const notificationCenterFilter = target.closest('[data-notification-center-filter]');
+  const notificationCenterCategory = target.closest('[data-notification-center-category]');
+  const notificationCenterSeverity = target.closest('[data-notification-center-severity]');
+  const notificationCenterStatus = target.closest('[data-notification-center-status]');
   const notificationCenterPageButton = target.closest('[data-notification-center-page]');
   const notificationCenterMarkAll = target.closest('[data-notification-center-mark-all]');
+  const notificationCenterRead = target.closest('[data-notification-read]');
+  const notificationCenterResolve = target.closest('[data-notification-resolve]');
+  const notificationCenterOpen = target.closest('[data-notification-open]');
   const paletteOption = target.closest('[data-palette-index]');
 
   if (!target.closest('.shell-popover-wrap')) closeShellPopovers(false);
@@ -13155,6 +13253,27 @@ document.addEventListener('click', event => {
     render();
     return;
   }
+  if (notificationCenterCategory) {
+    event.preventDefault();
+    state.notificationCenterCategory = notificationCenterCategory.dataset.notificationCenterCategory;
+    state.notificationCenterPage = 1;
+    render();
+    return;
+  }
+  if (notificationCenterSeverity) {
+    event.preventDefault();
+    state.notificationCenterSeverity = notificationCenterSeverity.dataset.notificationCenterSeverity;
+    state.notificationCenterPage = 1;
+    render();
+    return;
+  }
+  if (notificationCenterStatus) {
+    event.preventDefault();
+    state.notificationCenterStatus = notificationCenterStatus.dataset.notificationCenterStatus;
+    state.notificationCenterPage = 1;
+    render();
+    return;
+  }
   if (notificationCenterPageButton) {
     event.preventDefault();
     state.notificationCenterPage = Number(notificationCenterPageButton.dataset.notificationCenterPage);
@@ -13166,6 +13285,43 @@ document.addEventListener('click', event => {
     markAllNotificationsRead();
     return;
   }
+  if (notificationCenterRead) {
+    event.preventDefault();
+    const key = notificationCenterRead.dataset.notificationRead;
+    const isRead = state.notificationReadKeys.includes(key)
+      || notificationCenterItems().find(item => item.key === key)?.isRead;
+    (async () => {
+      try {
+        if (isRead) {
+          await window.supabaseRecord.markNotificationsUnread([key]);
+          applyUnreadNotificationKeys([key]);
+          toast('Notification marked unread.');
+        } else {
+          await window.supabaseRecord.markNotificationsRead([key]);
+          applyReadNotificationKeys([key]);
+          toast('Notification marked read.');
+        }
+        render();
+      } catch (error) {
+        console.error('Notification read state could not be changed.', error);
+        toast(friendlyRpcError(error), 'error');
+      }
+    })();
+    return;
+  }
+  if (notificationCenterResolve) {
+    event.preventDefault();
+    resolveNotificationKeys([notificationCenterResolve.dataset.notificationResolve]).catch(error => {
+      console.error('Notification could not be resolved.', error);
+      toast(friendlyRpcError(error), 'error');
+    });
+    return;
+  }
+  if (notificationCenterOpen) {
+    event.preventDefault();
+    openNotification(notificationCenterOpen.dataset.notificationOpen);
+    return;
+  }
   if (notificationMarkAll) {
     event.preventDefault();
     markAllNotificationsRead();
@@ -13173,8 +13329,11 @@ document.addEventListener('click', event => {
   }
   if (notificationViewAll) {
     event.preventDefault();
-    state.notificationViewAll = !state.notificationViewAll;
-    rerenderNotificationPopover(true);
+    if (['Administrator', 'Manager'].includes(state.role)) setView('notifications');
+    else {
+      state.notificationViewAll = !state.notificationViewAll;
+      rerenderNotificationPopover(true);
+    }
     return;
   }
   if (notificationItem) {

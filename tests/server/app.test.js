@@ -3,7 +3,7 @@ const http = require('node:http');
 const { once } = require('node:events');
 const test = require('node:test');
 const { io: connectSocket } = require('socket.io-client');
-const { createApp } = require('./app');
+const { createApp } = require('../../server/app');
 const {
   BUSINESS_EVENT_ROLES,
   broadcastRealtimeEvent,
@@ -11,7 +11,7 @@ const {
   EVENT_ROOMS,
   ROLE_ROOMS,
   sanitizeEventPayload
-} = require('./realtime');
+} = require('../../server/realtime');
 
 const validPayload = {
   name: 'Test Guest',

@@ -1,8 +1,8 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const logic = require('./frontend/business-logic.js');
-const ocr = require('./frontend/ivs-ocr.js');
-const faceMatching = require('./frontend/face-matching.js');
+const logic = require('../frontend/business-logic.js');
+const ocr = require('../frontend/ivs-ocr.js');
+const faceMatching = require('../frontend/face-matching.js');
 
 const kg = { name: 'Kilogram', abbreviation: 'kg', dimension: 'weight', conversionToBase: 1000 };
 const g = { name: 'Gram', abbreviation: 'g', dimension: 'weight', conversionToBase: 1 };

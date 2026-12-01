@@ -186,7 +186,7 @@ As Receptionist, open a shift and record 4 adults, 1 Senior/PWD, and 2 kids at a
 
 | Phase B/C verification | Result | Evidence |
 | --- | --- | --- |
-| JavaScript syntax and focused tests | PASS | `node --check frontend/app.js`, `node --check frontend/supabase-config.js`, and `node --test business-logic.test.js supabase-config.test.js`: 29/29 tests passed, including RPC payload/idempotency and 15-second save, walk-in, and bill-close timeout tests. |
+| JavaScript syntax and focused tests | PASS | `node --check frontend/app.js`, `node --check frontend/supabase-config.js`, and `node --test tests/business-logic.test.js tests/supabase-config.test.js`: 29/29 tests passed, including RPC payload/idempotency and 15-second save, walk-in, and bill-close timeout tests. |
 | Whitespace/diff check | PASS | `git diff --check` completed successfully. |
 | Migration and transactional database acceptance | NOT RUN after latest fixes | Migration 014 fixed the package-free Walk-in guard. Supabase later reported `Past reservations are read-only for this role` while closing a bill linked to a past reservation; migration 015 now narrowly permits that settled bill-close transition. Run both acceptance scripts after applying 015. |
 | Browser workflow and visual checks | NOT RUN | Apply migrations 013–015 and deploy the browser files, then retry bill close and the manual steps above. |
@@ -195,7 +195,7 @@ As Receptionist, open a shift and record 4 adults, 1 Senior/PWD, and 2 kids at a
 
 | Check | Result | Evidence |
 | --- | --- | --- |
-| Senior/PWD estimate and whole-number/total validation | PASS | `node --test business-logic.test.js supabase-config.test.js`: the 4/1/2 estimate is PHP 2,606; zero, negative, and fractional counts are rejected. |
+| Senior/PWD estimate and whole-number/total validation | PASS | `node --test tests/business-logic.test.js tests/supabase-config.test.js`: the 4/1/2 estimate is PHP 2,606; zero, negative, and fractional counts are rejected. |
 | Reservation row mapping | PASS | The same test run verifies `senior_pwd_count` and `source` map in both directions. |
 | Migration and database acceptance | FAIL, correction ready | The screenshot showed `reservations_guest_count_check` still required `guests = adults + children`. Migration 012 replaces it with the three-category total. Apply 012, then rerun the acceptance script; database verification is still pending. The script checks contactless 4/1/2 seating, 7-seat capacity, invalid counts, phone-only staff booking, and a public Pending Website booking, then rolls back. |
 | Browser form flow | NOT RUN | Manual browser verification is required; see the acceptance steps below. |
@@ -258,7 +258,7 @@ The user reported that the original 007/008 acceptance run succeeded. The databa
 | Existing Phase 2 and non-POS features | NOT RUN | No Supabase migration or browser regression run has been performed. |
 | SQL INSERT column/value arity | PASS | Migrations 010 and 011 contain no data INSERTs. The Phase A acceptance fixture INSERTs were statically checked for matching target columns and values; PostgreSQL execution remains pending. |
 | PostgreSQL migration/acceptance execution | NOT RUN | The database client reports “Connection not found”; no migration or acceptance SQL was executed here. |
-| JavaScript syntax and test suite | PASS | `node --check frontend/app.js`, `node --check frontend/business-logic.js`, `node --check frontend/supabase-config.js`, and `node --test business-logic.test.js supabase-config.test.js` completed successfully; 25/25 tests passed. |
+| JavaScript syntax and test suite | PASS | `node --check frontend/app.js`, `node --check frontend/business-logic.js`, `node --check frontend/supabase-config.js`, and `node --test tests/business-logic.test.js tests/supabase-config.test.js` completed successfully; 25/25 tests passed. |
 
 ### Manual verification still required
 

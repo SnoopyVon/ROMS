@@ -8,7 +8,8 @@
   "scripts": {
     "start": "node server/index.js",
     "dev": "node --watch server/index.js",
-    "test": "node --test app-error.test.js business-logic.test.js supabase-config.test.js server/app.test.js server/realtime.test.js"
+    "test": "node --test tests/app-error.test.js tests/business-logic.test.js tests/supabase-config.test.js tests/server/app.test.js tests/server/realtime.test.js",
+    "check:theme-contrast": "node scripts/theme-contrast-check.js"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.119.2",

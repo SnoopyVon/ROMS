@@ -4,7 +4,7 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const configSource = fs.readFileSync(path.join(__dirname, 'frontend', 'supabase-config.js'), 'utf8');
+const configSource = fs.readFileSync(path.join(__dirname, '..', 'frontend', 'supabase-config.js'), 'utf8');
 
 function loadSupabaseRecord(rpc, clientOverrides = {}, hash = '', fetchImpl = async () => {}, realtimePublisher) {
   const timers = new Map();

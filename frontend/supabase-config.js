@@ -165,7 +165,8 @@ function mapDatabaseRecord(collection, row) {
       targetRoles: Array.isArray(row.target_roles) ? row.target_roles : [],
       referenceType: row.reference_type || '', referenceId: row.reference_id || '',
       isRead: Boolean(row.is_read), isResolved: Boolean(row.is_resolved),
-      dedupeKey: row.dedupe_key || '', createdAt: row.created_at || null
+      dedupeKey: row.dedupe_key || '', createdAt: row.created_at || null,
+      resolvedAt: row.resolved_at || null
     };
   }
   if (collection === 'productionLogs') {
@@ -1019,6 +1020,54 @@ window.supabaseRecord = {
     throwIfError(error);
     if (!Array.isArray(data) || data.some(key => typeof key !== 'string')) {
       throw new Error('The database returned invalid notification read state.');
+    }
+    return data;
+  },
+  async notificationResolvedKeys() {
+    const { data, error } = await withSaveTimeout(
+      signal => abortableRequest(
+        window.supabaseClient.rpc('costtrack_notification_resolved_keys'),
+        signal
+      ),
+      'Resolved notification state request'
+    );
+    throwIfError(error);
+    if (!Array.isArray(data)) {
+      throw new Error('The database returned invalid resolved notification state.');
+    }
+    return data;
+  },
+  async markNotificationsUnread(notificationKeys) {
+    if (!Array.isArray(notificationKeys) || notificationKeys.some(key => typeof key !== 'string')) {
+      throw new TypeError('Notification keys must be an array of strings.');
+    }
+    if (!notificationKeys.length) return 0;
+    const { data, error } = await withSaveTimeout(
+      signal => abortableRequest(window.supabaseClient.rpc('costtrack_mark_notifications_unread', {
+        p_notification_keys: notificationKeys
+      }), signal),
+      'Mark notifications unread'
+    );
+    throwIfError(error);
+    if (!Number.isInteger(data) || data < 0) {
+      throw new Error('The database returned an invalid unread update count.');
+    }
+    return data;
+  },
+  async resolveNotifications(notificationKeys) {
+    if (!Array.isArray(notificationKeys) || notificationKeys.some(key => typeof key !== 'string')) {
+      throw new TypeError('Notification keys must be an array of strings.');
+    }
+    if (!notificationKeys.length) return 0;
+    const { data, error } = await withSaveTimeout(
+      signal => abortableRequest(window.supabaseClient.rpc('costtrack_resolve_notifications', {
+        p_notification_keys: notificationKeys
+      }), signal),
+      'Resolve notifications'
+    );
+    throwIfError(error);
+    if (!Number.isInteger(data) || data < 0) {
+      throw new Error('The database returned an invalid resolution count.');
     }
     return data;
   },

@@ -47,6 +47,6 @@ The existing POS workflow requires a second approver for full-bill waivers and 1
 | Existing POS price snapshots and closed-bill reporting paths | Verified in the existing SQL workflow and report definitions. |
 | Reservation booked-price snapshot and open-bill service-charge snapshot | Not implemented. Active-reservation package edits and package, charge, discount, extra-guest, and service-charge rule edits while any bill is open are guarded as described above. |
 | Approval for complimentary guests and all partial courtesy discounts | Not implemented in the protected POS workflow. |
-| Automated application tests | PASS: `node --check frontend/app.js`, `node --check frontend/supabase-config.js`, `node --check frontend/business-logic.js`; `node --test business-logic.test.js supabase-config.test.js` passed 129/129 tests. Database acceptance checks require applying the migration in an approved Supabase environment. |
+| Automated application tests | PASS: `node --check frontend/app.js`, `node --check frontend/supabase-config.js`, `node --check frontend/business-logic.js`; `node --test tests/business-logic.test.js tests/supabase-config.test.js` passed 129/129 tests. Database acceptance checks require applying the migration in an approved Supabase environment. |
 
 Apply `053_pricing_billing_governance.sql` to Supabase before relying on database-enforced controls. Then run `053_pricing_billing_governance_acceptance.sql` to verify installed policies, triggers, and existing snapshot columns. Neither script is applied to a live database by this change.

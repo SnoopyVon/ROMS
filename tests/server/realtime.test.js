@@ -6,7 +6,7 @@ const {
   EVENT_ROOMS,
   ROLE_ROOMS,
   sanitizeEventPayload
-} = require('./realtime');
+} = require('../../server/realtime');
 
 const AUTOMATION_EVENT_ROLES = {
   'reservation-reminder': ['Manager', 'Receptionist'],

@@ -378,6 +378,9 @@ function broadcastRealtimeEvent(io, event, payload = {}, notificationRoles) {
   for (const room of targetRooms.slice(1)) {
     broadcast = broadcast.to(`staff:${room}`);
   }
+  if (process.env.NODE_ENV !== 'production') {
+    console.info('[SOCKET EMIT]', event, sanitized.eventType);
+  }
   broadcast.emit(event, sanitized);
   return true;
 }

@@ -4,7 +4,7 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const appSource = fs.readFileSync(path.join(__dirname, 'frontend', 'app.js'), 'utf8');
+const appSource = fs.readFileSync(path.join(__dirname, '..', 'frontend', 'app.js'), 'utf8');
 const helperStart = appSource.indexOf('function friendlyRpcError(error) {');
 const helperEnd = appSource.indexOf('\nfunction lowStock()', helperStart);
 assert.notEqual(helperStart, -1, 'friendlyRpcError must exist');
