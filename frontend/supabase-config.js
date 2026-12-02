@@ -605,6 +605,24 @@ window.supabaseRecord = {
     }
     return { tokenHash: data.token_hash };
   },
+  async checkFaceRegistration(descriptor) {
+    if (
+      !Array.isArray(descriptor)
+      || descriptor.length !== 128
+      || descriptor.some(value => typeof value !== 'number' || !Number.isFinite(value) || value < -1 || value > 1)
+    ) {
+      throw new TypeError('A valid face scan is required.');
+    }
+    const { data, error } = await invokeUserManagementFunction({
+      action: 'check_face',
+      descriptor
+    }, 'Face registration check');
+    if (error) await throwInvitationError(error, 'Face registration check failed.');
+    if (!data || data.registered !== false) {
+      throw new Error('The face registration service returned an invalid response.');
+    }
+    return data;
+  },
   async inviteUser({ email, fullName, role, verificationRecord = null }) {
     if (typeof fullName !== 'string' || !fullName.trim() || fullName.trim().length > 160) {
       throw new TypeError('Full name must be between 1 and 160 characters.');

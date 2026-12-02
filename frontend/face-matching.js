@@ -4,9 +4,12 @@
   const PASSED_SIMILARITY_SCORE = 85;
   const MANUAL_REVIEW_SIMILARITY_SCORE = 70;
   const MIN_FACE_SHARPNESS = 40;
+  const MIN_LIVE_FACE_BRIGHTNESS = 38;
   const MIN_ID_FACE_SHARPNESS = 8;
   const MIN_ID_FACE_WIDTH_RATIO = 0.035;
   const MAX_FACE_IMAGE_WIDTH = 1600;
+  const LIVE_PERSON_VERIFICATION_MESSAGE = 'Live person verification required. Images, photos, and screen displays are not allowed.';
+  const LIVE_POSE_TIMEOUT_MS = 15000;
   const FACE_SCAN_INSTRUCTIONS = [
     'Look straight at the camera.',
     'Look to the left.',
@@ -23,7 +26,11 @@
   ];
   const LIVE_POSES = FACE_SCAN_STEPS;
   const APPLICANT_LIVE_POSES = FACE_SCAN_STEPS;
-  const LOGIN_LIVE_POSES = FACE_SCAN_STEPS;
+  const LOGIN_LIVE_POSES = [
+    { key: 'straight', text: 'Look straight.' },
+    { key: 'left', text: 'Look to the left.' },
+    { key: 'right', text: 'Look to the right.' }
+  ];
   const CLOSER_FACTOR = 1.12;
   const FARTHER_FACTOR = 0.90;
   const MIN_LIVE_FACE_WIDTH = 0.14;
@@ -434,6 +441,28 @@
     return '';
   }
 
+  function liveLightingIssue(lighting) {
+    if (!Number.isFinite(lighting?.average) || lighting.average < MIN_LIVE_FACE_BRIGHTNESS) {
+      return 'too_dark';
+    }
+    if (lighting.average > 215 || lighting.clippedRatio > 0.35) return 'too_bright';
+    return '';
+  }
+
+  function createLivePoseChallenge(poses = LIVE_POSES, random = Math.random) {
+    const straight = poses.find(step => step.key === 'straight');
+    const remaining = poses.filter(step => step.key !== 'straight');
+    if (!straight || !remaining.length) throw new Error('The live face challenge is not configured.');
+
+    if (poses !== LOGIN_LIVE_POSES) {
+      for (let index = remaining.length - 1; index > 0; index -= 1) {
+        const swapIndex = Math.floor(random() * (index + 1));
+        [remaining[index], remaining[swapIndex]] = [remaining[swapIndex], remaining[index]];
+      }
+    }
+    return [straight, ...remaining];
+  }
+
   function faceScanError(status, context = 'id') {
     if (context === 'id') {
       if (status === 'not_detected') return 'No face was detected in the uploaded ID. Please upload a valid ID image.';
@@ -447,11 +476,13 @@
   async function captureLiveFace(video, {
     isCancelled = () => false,
     onStatus = () => {},
-    onProgress = () => {}
+    onProgress = () => {},
+    poses = LIVE_POSES
   } = {}) {
     let straightPose = null;
     let photo = null;
     const faceStabilizer = createLiveFaceStabilizer();
+    const challenge = createLivePoseChallenge(poses);
     const captureFrame = () => new Promise((resolve, reject) => {
       const canvas = root.document.createElement('canvas');
       canvas.width = video.videoWidth;
@@ -469,19 +500,24 @@
       );
     });
 
-    for (let stepIndex = 0; stepIndex < FACE_SCAN_STEPS.length; stepIndex += 1) {
+    for (let stepIndex = 0; stepIndex < challenge.length; stepIndex += 1) {
       if (isCancelled()) return null;
-      const step = FACE_SCAN_STEPS[stepIndex];
+      const step = challenge[stepIndex];
       onStatus(step.text);
       onProgress(0);
       let steadyFrames = 0;
       let stepPassed = false;
+      let stepStartedAt = null;
 
       while (!stepPassed) {
         if (isCancelled()) return null;
         const info = await inspectLiveFrame(video);
         if (isCancelled()) return null;
         const tracked = faceStabilizer.update(info);
+        if (tracked.status === 'detected' && !stepStartedAt) stepStartedAt = Date.now();
+        if (stepStartedAt && Date.now() - stepStartedAt >= LIVE_POSE_TIMEOUT_MS) {
+          throw new Error(LIVE_PERSON_VERIFICATION_MESSAGE);
+        }
 
         if (tracked.status === 'detected' && !tracked.current) {
           onStatus(step.text);
@@ -525,7 +561,7 @@
     if (inspected.status !== 'detected' || !Array.isArray(inspected.descriptor)) {
       throw new Error(faceScanError(inspected.status, 'live'));
     }
-    return { descriptor: inspected.descriptor, photo };
+    return { descriptor: inspected.descriptor, photo, livenessPassed: true };
   }
 
   async function inspectLiveFrame(video) {
@@ -561,8 +597,8 @@
       return { status: 'off_center' };
     }
     const lighting = faceLighting(video, box);
-    if (lighting.average < 50) return { status: 'too_dark' };
-    if (lighting.average > 215 || lighting.clippedRatio > 0.35) return { status: 'too_bright' };
+    const lightingIssue = liveLightingIssue(lighting);
+    if (lightingIssue) return { status: lightingIssue };
     if (faceSharpness(video, box) < MIN_FACE_SHARPNESS) {
       return { status: 'blurry' };
     }
@@ -687,6 +723,7 @@
     compareImages,
     classifyDistance,
     classifySimilarity,
+    createLivePoseChallenge,
     similarityScore,
     similarityIndicator: similarityScore,
     LIVE_POSES,
@@ -702,6 +739,9 @@
     liveFrameIssue,
     inspectFace,
     inspectLiveFrame,
+    liveLightingIssue,
+    LIVE_PERSON_VERIFICATION_MESSAGE,
+    MIN_LIVE_FACE_BRIGHTNESS,
     poseFromLandmarks,
     poseMatches
   };

@@ -30,6 +30,16 @@ function assertValidationError(action: () => unknown, message: string): void {
 
 Deno.test("account creation is supported and restricted to Administrators", () => {
   assertEquals(
+    isSupportedUserAction("check_face"),
+    true,
+    "face registration checks must pass the action allowlist",
+  );
+  assertEquals(
+    requiresAdministratorForUserAction("check_face"),
+    true,
+    "face registration checks must require an active Administrator",
+  );
+  assertEquals(
     isSupportedUserAction("create_account"),
     true,
     "account creation must pass the action allowlist",
@@ -192,6 +202,7 @@ Deno.test("direct account creation requires a confirmed face match and strong pa
   const valid = {
     applicant_name: "Staff Member",
     id_type: "National ID",
+    id_number: " ab-1234 5678 ",
     id_number_masked: "****5678",
     ocr_summary: {
       full_name: "Staff Member",
@@ -214,6 +225,19 @@ Deno.test("direct account creation requires a confirmed face match and strong pa
     parseVerifiedAccountRecord(valid, actorId).face_match_result,
     "match",
     "a verified face match should be accepted",
+  );
+  assertEquals(
+    parseVerifiedAccountRecord(valid, actorId).id_number,
+    "AB12345678",
+    "full ID should be normalized for the server-side duplicate check",
+  );
+  assertValidationError(
+    () => parseVerifiedAccountRecord({ ...valid, id_number: "" }, actorId),
+    "account creation must require an ID number for duplicate checking",
+  );
+  assertValidationError(
+    () => parseVerifiedAccountRecord({ ...valid, id_number: "A".repeat(65) }, actorId),
+    "account creation must reject ID numbers longer than the fingerprint limit",
   );
   const manualReview = parseVerifiedAccountRecord({
     ...valid,
@@ -371,6 +395,13 @@ Deno.test("rejects raw ID, non-match without override, and foreign evidence path
     consent_given: true,
   };
 
+  assertValidationError(
+    () => parseVerificationRecordPayload({
+      ...valid,
+      id_number: "AB12345678",
+    }, actorId),
+    "raw ID values should not be retained in ordinary verification records",
+  );
   assertValidationError(
     () => parseVerificationRecordPayload({
       ...valid,
