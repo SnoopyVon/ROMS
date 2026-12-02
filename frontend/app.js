@@ -1934,9 +1934,9 @@ function login(message = '') {
         <div class="login-face-camera-frame">
           <video id="faceLoginVideo" autoplay playsinline muted aria-label="Live camera preview" hidden></video>
           <span id="faceLoginGuide" class="login-face-camera-guide" aria-hidden="true" hidden></span>
-          <p id="faceLoginPlaceholder" class="login-face-camera-placeholder">Click Start Face Scan to open the camera.</p>
+          <p id="faceLoginPlaceholder" class="login-face-camera-placeholder">Camera preview will appear here.</p>
         </div>
-        <p id="faceLoginStatus" class="login-face-scan-note" role="status" aria-live="polite">Camera is off. Select Start Face Scan when ready.</p>
+        <p id="faceLoginStatus" class="login-face-scan-note" role="status" aria-live="polite">Camera off.</p>
         <p id="faceLoginError" class="login-face-scan-error" role="alert" aria-live="assertive" hidden></p>
         <button class="primary-btn" id="faceLoginStartButton" type="button">Start Face Scan</button>
         <button class="link-button" id="loginUsingPasswordButton" type="button">Login using a password</button>
@@ -1992,12 +1992,12 @@ function formatStockQuantity(value) {
     ? new Intl.NumberFormat('en', { maximumFractionDigits: 2 }).format(quantity)
     : '—';
 }
+function dateOffset(date, offset) {
+  const value = new Date(`${date}T12:00:00Z`);
+  value.setUTCDate(value.getUTCDate() + offset);
+  return value.toISOString().slice(0, 10);
+}
 function inventoryMovementPeriods(businessDate) {
-  const dateOffset = (date, offset) => {
-    const value = new Date(`${date}T12:00:00Z`);
-    value.setUTCDate(value.getUTCDate() + offset);
-    return value.toISOString().slice(0, 10);
-  };
   const currentStart = dateOffset(businessDate, -6);
   const previousStart = dateOffset(businessDate, -13);
   const previousEnd = dateOffset(businessDate, -7);
@@ -2251,7 +2251,71 @@ function roleDashboard() {
     : state.role === 'Manager'
       ? `${inventoryDashboardPanels}<div class="dashboard-grid">${reservationPanel}</div>`
       : `${inventoryDashboardPanels}<div class="dashboard-grid">${reservationPanel}</div>`;
-  return `<div class="welcome-row"><div><div class="eyebrow">${eyebrow}</div><h1>${dashboardGreeting()}</h1><p>${subtitle}</p><p class="dashboard-date">Business date · <time datetime="${businessDate}">${esc(businessDateLabel)}</time></p></div>${state.role === 'Receptionist' ? '<button class="primary-btn" data-action="open-reservation">+ New reservation</button>' : state.role === 'Inventory Clerk' || state.role === 'Administrator' || state.role === 'Manager' ? '<button class="primary-btn" data-action="open-receiving">+ Receive inventory</button>' : '<button class="primary-btn" data-view="production">Open production board</button>'}</div>${priorityAlerts}${revenueDashboardErrorPanel}<div class="metric-grid role-metric-grid">${cards.join('')}</div>${fohMetrics}${state.role === 'Receptionist' ? `<div class="dashboard-grid">${reservationPanel}<div class="panel"><div class="panel-title">Front-of-house checklist</div><div class="checklist"><span>✓ Confirm pending bookings</span><span>○ Check in arriving guests</span><span>○ Review table assignments</span></div></div></div>` : state.role === 'Chef / Kitchen Staff' ? `<div class="dashboard-grid">${kitchenPanel}<div class="panel"><div class="panel-title">Today’s kitchen checklist</div><div class="checklist"><span>✓ Review today’s prep targets</span><span>○ Start a batch from the production board</span><span>○ Mark each cooked batch ready</span></div></div></div>` : operationalPanels}${state.role === 'Chef / Kitchen Staff' ? '' : costAnalytics}`;
+  const dashboardReport = (id, title, description, reportTab, rowsKey, valueKey, labelKey, type, unit, view = 'reports') =>
+    dashboardReportChart({ id, title, description, reportTab, rowsKey, valueKey, labelKey, type, unit, view });
+  let summaryCharts = '';
+  if (state.role === 'Receptionist') {
+    const upcomingReservations = reservations.filter(item =>
+      item.date >= businessDate
+      && item.date <= dateOffset(businessDate, 6)
+      && !['Cancelled', 'Completed', 'No-show'].includes(item.status)
+    );
+    const reservationsByStatus = [...upcomingReservations.reduce((counts, item) => {
+      counts.set(item.status, (counts.get(item.status) || 0) + 1);
+      return counts;
+    }, new Map())].map(([status, count]) => ({ status, count }));
+    const guestsByDate = [...upcomingReservations.reduce((guests, item) => {
+      guests.set(item.date, (guests.get(item.date) || 0) + Number(item.guests || 0));
+      return guests;
+    }, new Map())]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([date, guests]) => ({ date, guests }));
+    summaryCharts = [
+      reportChartPanel('dashboardReservationStatus', 'Upcoming reservations by status', 'Active reservations over the next 7 days.', reservationsByStatus, 'count', 'status', 'doughnut', 'reservations', false, 'No upcoming reservations.', 'dashboard'),
+      reportChartPanel('dashboardExpectedGuests', 'Expected guests by day', 'Guest counts for active reservations over the next 7 days.', guestsByDate, 'guests', 'date', 'bar', 'guests', false, 'No upcoming reservations.', 'dashboard')
+    ].join('');
+  } else if (state.role === 'Administrator') {
+    summaryCharts = [
+      dashboardReport('dashboardRevenueSummary', 'Closed-bill revenue by day', 'Net revenue grouped by Manila business date.', 'daily_revenue', 'rows', 'net_revenue', 'period', 'bar', 'currency'),
+      dashboardReport('dashboardInventorySummary', 'Inventory valuation by category', 'Current stock valuation using latest ingredient costs.', 'inventory', 'valuation_by_category', 'valuation', 'category', 'bar', 'currency'),
+      dashboardReport('dashboardWasteSummary', 'Ingredient waste cost by reason', 'Share of ingredient waste cost grouped by recorded reason.', 'waste', 'by_reason', 'waste_cost', 'reason', 'doughnut', 'currency'),
+      dashboardReport('dashboardProductionSummary', 'Portions produced by dish', 'Recorded portions produced, grouped by dish.', 'production', 'rows', 'covers_produced', 'recipe', 'bar', 'portions')
+    ].join('');
+  } else if (state.role === 'Manager') {
+    summaryCharts = [
+      dashboardReport('dashboardSalesPerformance', 'Closed-bill revenue trend', 'Net revenue grouped by reporting period.', 'revenue_trend', 'rows', 'net_revenue', 'period', 'line', 'currency'),
+      dashboardReport('dashboardCustomerActivity', 'Customers served', 'Actual bill counts; no estimate is used.', 'customer_count', 'rows', 'customers_served', 'period', 'bar', 'customers'),
+      dashboardReport('dashboardInventoryOverview', 'Inventory valuation by category', 'Current stock valuation using latest ingredient costs.', 'inventory', 'valuation_by_category', 'valuation', 'category', 'bar', 'currency'),
+      dashboardReport('dashboardFoodCostSummary', 'Food cost over time', 'Food cost percentage by reporting period.', 'food_cost', 'rows', 'food_cost_pct', 'period', 'line', '%')
+    ].join('');
+  } else if (state.role === 'Inventory Clerk') {
+    summaryCharts = [
+      dashboardReport('dashboardInventorySummary', 'Ingredients by category', 'Ingredient counts by category.', 'inventory', 'valuation_by_category', 'ingredients', 'category', 'bar', 'ingredients'),
+      dashboardReport('dashboardWasteSummary', 'Waste quantity by ingredient', 'Quantities are labelled with each ingredient unit.', 'waste', 'by_ingredient', 'quantity', 'name', 'bar')
+    ].join('');
+  } else if (state.role === 'Chef / Kitchen Staff') {
+    const [rangeStart, rangeEnd] = dateRangeBounds();
+    const wasteByDish = new Map();
+    all('preparedFoodWasteLogs')
+      .filter(item => item.date >= rangeStart && item.date <= rangeEnd)
+      .forEach(item => {
+        const name = String(item.dishName || '').trim();
+        if (!name) return;
+        const key = name.toLocaleLowerCase();
+        const dish = wasteByDish.get(key) || { name, portions: 0 };
+        dish.portions += Number(item.quantity || 0);
+        wasteByDish.set(key, dish);
+      });
+    const preparedWasteByDish = [...wasteByDish.values()]
+      .sort((left, right) => right.portions - left.portions || left.name.localeCompare(right.name))
+      .slice(0, 8);
+    summaryCharts = [
+      dashboardReport('dashboardProductionSummary', 'Portions produced by dish', 'Recorded portions produced, grouped by dish.', 'production', 'rows', 'covers_produced', 'recipe', 'bar', 'portions'),
+      reportChartPanel('dashboardPreparedWasteSummary', 'Prepared food waste by dish', 'Recorded prepared-food waste in portions, grouped by dish.', preparedWasteByDish, 'portions', 'name', 'bar', 'portions', false, 'No prepared-food waste in this period.', 'waste', '', false, 'Open Waste Logs')
+    ].join('');
+  }
+  const summaryChartGrid = summaryCharts ? `<div class="report-chart-grid dashboard-summary-chart-grid">${summaryCharts}</div>` : '';
+  return `<div class="welcome-row"><div><div class="eyebrow">${eyebrow}</div><h1>${dashboardGreeting()}</h1><p>${subtitle}</p><p class="dashboard-date">Business date · <time datetime="${businessDate}">${esc(businessDateLabel)}</time></p></div>${state.role === 'Receptionist' ? '<button class="primary-btn" data-action="open-reservation">+ New reservation</button>' : state.role === 'Inventory Clerk' || state.role === 'Administrator' || state.role === 'Manager' ? '<button class="primary-btn" data-action="open-receiving">+ Receive inventory</button>' : '<button class="primary-btn" data-view="production">Open production board</button>'}</div>${summaryChartGrid}${priorityAlerts}${revenueDashboardErrorPanel}<div class="metric-grid role-metric-grid">${cards.join('')}</div>${fohMetrics}${state.role === 'Receptionist' ? `<div class="dashboard-grid">${reservationPanel}<div class="panel"><div class="panel-title">Front-of-house checklist</div><div class="checklist"><span>✓ Confirm pending bookings</span><span>○ Check in arriving guests</span><span>○ Review table assignments</span></div></div></div>` : state.role === 'Chef / Kitchen Staff' ? `<div class="dashboard-grid">${kitchenPanel}<div class="panel"><div class="panel-title">Today’s kitchen checklist</div><div class="checklist"><span>✓ Review today’s prep targets</span><span>○ Start a batch from the production board</span><span>○ Mark each cooked batch ready</span></div></div></div>` : operationalPanels}${state.role === 'Chef / Kitchen Staff' ? '' : costAnalytics}`;
 }
 function inventoryBatchVisibility(productBatches, asOfDate = manilaBusinessToday()) {
   const classified = productBatches.map(batch => ({
@@ -2924,23 +2988,7 @@ function kitchenHistoricalInsights(reportTab) {
       producedByDish.set(dish.id, current);
     });
     const mostProduced = [...producedByDish.values()].sort((a, b) => b.portions - a.portions).slice(0, 3);
-    const consumedIngredients = new Map();
-    productionLogs.forEach(log => {
-      const dish = recipe(log.recipeId);
-      if (!dish) return;
-      const producedPortions = log.coversProduced != null
-        ? Number(log.coversProduced)
-        : Math.round(Number(log.quantity || 0) * Number(dish.batchYield || 30));
-      dish.ingredients.forEach(line => {
-        const product = ingredient(line.ingredientId);
-        if (!product) return;
-        const scale = producedPortions / Math.max(1, Number(dish.batchYield || 30));
-        const current = consumedIngredients.get(product.id) || { name: product.name, unit: product.unit, quantity: 0 };
-        current.quantity += Number(line.quantity || 0) * scale;
-        consumedIngredients.set(product.id, current);
-      });
-    });
-    const topConsumed = [...consumedIngredients.values()].sort((a, b) => b.quantity - a.quantity).slice(0, 3);
+    const topConsumed = productionIngredientConsumption().slice(0, 3);
     return `<section class="kitchen-report-insights" aria-label="Historical production insights">
       ${insightsHeading('Historical production insights')}
       <div class="kitchen-analytics-grid kitchen-report-analytics">
@@ -2979,6 +3027,26 @@ function kitchenHistoricalInsights(reportTab) {
   }
 
   return '';
+}
+
+function productionIngredientConsumption() {
+  const consumedIngredients = new Map();
+  all('productionLogs').forEach(log => {
+    const dish = recipe(log.recipeId);
+    if (!dish) return;
+    const producedPortions = log.coversProduced != null
+      ? Number(log.coversProduced)
+      : Math.round(Number(log.quantity || 0) * Number(dish.batchYield || 30));
+    dish.ingredients.forEach(line => {
+      const product = ingredient(line.ingredientId);
+      if (!product) return;
+      const scale = producedPortions / Math.max(1, Number(dish.batchYield || 30));
+      const current = consumedIngredients.get(product.id) || { name: product.name, unit: product.unit, quantity: 0 };
+      current.quantity += Number(line.quantity || 0) * scale;
+      consumedIngredients.set(product.id, current);
+    });
+  });
+  return [...consumedIngredients.values()].sort((left, right) => right.quantity - left.quantity);
 }
 
 async function loadProductionBoard(force = false) {
@@ -4336,22 +4404,6 @@ function openUserDetails(userId) {
   const user = findUserManagementTarget(userId);
   if (!user) return toast('This staff account is no longer available. Refresh the list and try again.', 'error');
 
-  const history = state.verificationRecordHistory;
-  const verificationRecord = history.rows
-    .filter(record => String(record.profile_id) === String(user.id))
-    .sort((left, right) => new Date(right.verified_at).getTime() - new Date(left.verified_at).getTime())[0];
-  const verificationStatus = verificationRecord
-    ? verificationRecord.final_status === 'Approved' && verificationRecordIsAutomaticallyApproved(verificationRecord)
-      ? 'Approved · Automatically verified'
-      : verificationRecord.final_status === 'Approved' && verificationRecord.override_used
-        ? 'Approved · Administrator reviewed'
-        : verificationRecord.final_status
-    : history.loaded && !history.search && history.rows.length < 1000
-      ? 'No linked verification record found'
-      : 'Not available in the current verification results';
-  const verificationDate = verificationRecord
-    ? formatVerificationTimestamp(verificationRecord.verified_at)
-    : 'Not available';
   const accountStatus = user.accountStatus === 'Active' ? 'Active' : 'Inactive';
   const accountStatusClass = user.accountStatus === 'Active' ? 'status-good' : 'status-out';
   const content = `<div class="verification-record-detail">
@@ -4369,13 +4421,6 @@ function openUserDetails(userId) {
         <div><dt>Account ID</dt><dd>${esc(user.id)}</dd></div>
         <div><dt>Status</dt><dd><span class="status ${accountStatusClass}">${accountStatus}</span></dd></div>
         <div><dt>Last updated</dt><dd>${esc(formatUserManagementDate(user.updatedAt))}</dd></div>
-      </dl>
-    </section>
-    <section>
-      <h3>Verification</h3>
-      <dl>
-        <div><dt>Status</dt><dd>${esc(verificationStatus)}</dd></div>
-        <div><dt>Most recent verification</dt><dd>${esc(verificationDate)}</dd></div>
       </dl>
     </section>
   </div>`;
@@ -5297,7 +5342,7 @@ function updateApplicantFaceCaptureUi() {
       ? 'Waiting for camera permission…'
       : applicantFaceCameraState === 'error'
         ? 'The camera is off. Try the face scan again.'
-        : 'Click Start Face Scan to open the camera.';
+        : 'Camera preview will appear here.';
   }
   if (status) {
     status.textContent = applicantFaceCaptureMessage || (captured
@@ -5310,7 +5355,7 @@ function updateApplicantFaceCaptureUi() {
           ? 'Camera is ready. Follow the instructions.'
           : applicantFaceCameraState === 'error'
             ? 'Your face was not scanned. Try again.'
-            : 'Camera is off. Select Start Face Scan when ready.');
+            : 'Camera off.');
   }
   if (error) {
     error.textContent = applicantFaceCameraError;
@@ -5422,9 +5467,14 @@ async function captureFaceLoginDescriptor(video, runId) {
   }
   const scan = await faceMatching.captureLiveFace(video, {
     isCancelled: () => runId !== faceLoginRunId,
-    onStatus: setFaceLoginStatus
+    onStatus: setFaceLoginStatus,
+    poses: faceMatching.LOGIN_LIVE_POSES
   });
-  return scan?.descriptor || null;
+  if (!scan) return null;
+  if (scan.livenessPassed !== true) {
+    throw new Error(faceMatching.LIVE_PERSON_VERIFICATION_MESSAGE);
+  }
+  return scan.descriptor || null;
 }
 
 async function startFaceLoginScan() {
@@ -5513,7 +5563,7 @@ async function startFaceLoginScan() {
       : scanError?.code === 'face_partial_match'
         ? 'Face partially matches. Please retake the scan.'
         : scanError?.code === 'face_not_recognized'
-          ? 'Face does not match the registered user.'
+            ? 'Face not registered. Please contact an administrator or register first.'
           : cameraErrorNames.includes(scanError?.name)
             ? applicantFaceCameraErrorMessage(scanError)
           : scanError?.message || 'Face sign-in failed. Use your password instead.';
@@ -5608,6 +5658,7 @@ async function captureApplicantFace() {
     }
     const scan = await faceMatching.captureLiveFace(video, {
       isCancelled: () => runId !== applicantFaceCaptureRunId || state.applicantReviewStep !== 4,
+      poses: faceMatching.APPLICANT_LIVE_POSES,
       onStatus: message => {
         applicantFaceCaptureMessage = message;
         updateApplicantFaceCaptureUi();
@@ -5618,6 +5669,11 @@ async function captureApplicantFace() {
       }
     });
     if (!scan || runId !== applicantFaceCaptureRunId || state.applicantReviewStep !== 4) return;
+    if (scan.livenessPassed !== true) {
+      throw new Error(faceMatching.LIVE_PERSON_VERIFICATION_MESSAGE);
+    }
+    await window.supabaseRecord.checkFaceRegistration(scan.descriptor);
+    if (runId !== applicantFaceCaptureRunId || state.applicantReviewStep !== 4) return;
     const straightPhoto = scan.photo;
     applicantFaceDescriptor = scan.descriptor;
     const idImage = applicantIdFileForOcr || applicantIdFile;
@@ -11951,6 +12007,7 @@ async function submitApplicantAccountCreation() {
   const verificationDraft = {
     applicantName: String(applicantOcrFields.full_name || '').trim(),
     idType: [applicantOcrIdType, applicantOcrCardTypeName].filter(Boolean).join(' — ') || 'Unknown',
+    idNumber: String(applicantOcrFields.id_number || '').trim(),
     idNumberMasked: idNumber ? `****${idNumber}` : null,
     ocrSummary: {
       full_name: String(applicantOcrFields.full_name || '').trim(),
@@ -11988,6 +12045,7 @@ async function submitApplicantAccountCreation() {
     const verificationRecord = {
       applicant_name: verificationDraft.applicantName,
       id_type: verificationDraft.idType,
+      id_number: verificationDraft.idNumber,
       id_number_masked: verificationDraft.idNumberMasked,
       ocr_summary: verificationDraft.ocrSummary,
       face_scan_passed: true,
@@ -13146,13 +13204,14 @@ function modal(title, content, submit = 'Save record', modalClass = '', modalTyp
   const formId = isConfirmation ? `modalConfirmationForm-${sequence}` : 'modalForm';
   const closeLabel = ['read-only', 'popover', 'menu'].includes(modalType) ? '×' : 'Cancel';
   const closeAriaLabel = closeLabel === '×' ? 'Close dialog' : closeLabel;
+  const bottomCloseButton = closeLabel === '×' ? '' : `<button type="button" class="ghost-btn" data-action="close-modal" aria-label="${closeAriaLabel}">${closeLabel}</button>`;
   const actions = isConfirmation
-    ? `<div class="modal-actions"><button type="button" class="ghost-btn" data-action="close-modal" aria-label="${closeAriaLabel}">${closeLabel}</button><button type="button" class="primary-btn" data-action="confirm-modal">${submit || 'Continue'}</button></div>`
+    ? `<div class="modal-actions">${bottomCloseButton}<button type="button" class="primary-btn" data-action="confirm-modal">${submit || 'Continue'}</button></div>`
     : modalClass === 'applicant-review-modal'
       ? ''
     : ['removal', 'single-action'].includes(modalType)
       ? `<div class="modal-actions"><button class="primary-btn modal-submit" type="submit">${submit}</button></div>`
-      : `<div class="modal-actions${modalClass === 'pos-wizard-modal' ? ' pos-wizard-footer' : ''}"><div class="pos-wizard-footer-left">${modalClass === 'pos-wizard-modal' && submit && state.billWizard.screen > 1 ? '<button type="button" class="ghost-btn" data-action="bill-wizard-back">← Back</button>' : ''}</div><div class="pos-wizard-footer-right"><button type="button" class="ghost-btn" data-action="close-modal" aria-label="${closeAriaLabel}">${closeLabel}</button>${submit ? `<button class="primary-btn modal-submit" type="submit">${submit}</button>` : ''}</div></div>`;
+      : `<div class="modal-actions${modalClass === 'pos-wizard-modal' ? ' pos-wizard-footer' : ''}"><div class="pos-wizard-footer-left">${modalClass === 'pos-wizard-modal' && submit && state.billWizard.screen > 1 ? '<button type="button" class="ghost-btn" data-action="bill-wizard-back">← Back</button>' : ''}</div><div class="pos-wizard-footer-right">${bottomCloseButton}${submit ? `<button class="primary-btn modal-submit" type="submit">${submit}</button>` : ''}</div></div>`;
   const markup = `<div class="modal-backdrop" role="presentation"><div class="modal${modalClass ? ` ${esc(modalClass)}` : ''}" role="dialog" aria-modal="true" aria-labelledby="${titleId}" tabindex="-1" data-modal-type="${esc(modalType)}"><div class="modal-header"><div><div class="eyebrow">ROMS workspace</div><h2 id="${titleId}">${title}</h2></div><button type="button" class="modal-close" data-action="close-modal" aria-label="Close dialog">×</button></div><form id="${formId}" novalidate data-modal-type="${esc(modalType)}">${content}<div class="modal-notification" data-modal-notification role="status" aria-live="polite" hidden></div>${actions}</form></div></div>`;
   if (isConfirmation) root.insertAdjacentHTML('beforeend', markup);
   else root.innerHTML = markup;
@@ -13433,6 +13492,10 @@ function render({ preserveReportCharts = false } = {}) {
   }
   if (state.view === 'calendar') initializeReservationCalendar();
   if (state.view === 'reports' && !reportChartsReused) initializeReportCharts();
+  if (state.view === 'dashboard') {
+    initializeReportCharts();
+    loadDashboardReportData();
+  }
   if (state.view === 'reports') loadReportData();
   configureRealtimeSubscriptions().catch(error => {
     console.error('Realtime subscription setup failed.', error);
@@ -13559,10 +13622,71 @@ function exportRecipeReport(format) {
   URL.revokeObjectURL(url);
 }
 
-function reportChartPanel(id, title, description, rows, valueKey, labelKey, type, unit = '', forceEmpty = false, emptyMessage = 'No data in this range.') {
+function reportChartPanel(id, title, description, rows, valueKey, labelKey, type, unit = '', forceEmpty = false, emptyMessage = 'No data in this range.', dashboardView = '', errorMessage = '', loading = false, dashboardActionLabel = 'Open Report') {
   const chartRows = forceEmpty ? [] : rows.filter(item => item[valueKey] !== null && item[valueKey] !== undefined && item[valueKey] !== '' && Number.isFinite(Number(item[valueKey])));
-  if (chartRows.length) reportChartSpecs.push({ id, title, rows: chartRows, valueKey, labelKey, type, unit });
-  return `<section class="panel report-chart-panel"><h2 class="panel-title">${esc(title)}</h2><p class="panel-subtitle">${esc(description)}</p>${chartRows.length ? `<div class="report-chart-wrap"><canvas id="${id}" role="img" aria-label="${esc(title)}"></canvas></div>` : `<div class="empty-state" role="status">${esc(emptyMessage)}</div>`}</section>`;
+  if (chartRows.length) reportChartSpecs.push({ id, title, rows: chartRows, valueKey, labelKey, type, unit, dashboard: Boolean(dashboardView) });
+  const heading = dashboardView
+    ? `<div class="dashboard-summary-heading"><h2 class="panel-title">${esc(title)}</h2><button type="button" class="dashboard-open-report" data-view="${esc(dashboardView)}">${esc(dashboardActionLabel)}</button></div>`
+    : `<h2 class="panel-title">${esc(title)}</h2>`;
+  const emptyState = errorMessage
+    ? `<div class="error-state dashboard-chart-message" role="alert">${esc(errorMessage)}</div>`
+    : loading
+      ? '<div class="loading-state dashboard-chart-message" role="status">Loading report data…</div>'
+      : `<div class="empty-state dashboard-chart-message" role="status">${esc(emptyMessage)}</div>`;
+  return `<section class="panel report-chart-panel${dashboardView ? ' dashboard-summary-card' : ''}">${heading}<p class="panel-subtitle">${esc(description)}</p>${chartRows.length ? `<div class="report-chart-wrap"><canvas id="${id}" role="img" aria-label="${esc(title)}"></canvas></div>` : emptyState}</section>`;
+}
+function dashboardReportData(reportTab) {
+  const [start, end] = dateRangeBounds();
+  return reportServerData[reportDataKey(reportTab, start, end, 1)];
+}
+function dashboardReportChart({ id, title, description, reportTab, rowsKey = 'rows', valueKey, labelKey, type, unit = '', view = 'reports' }) {
+  const server = dashboardReportData(reportTab);
+  const rows = server && !server.error ? server[rowsKey] || [] : [];
+  return reportChartPanel(
+    id, title, description, rows, valueKey, labelKey, type, unit,
+    false, 'No data in this range.', view, server?.error || '', !server
+  );
+}
+function dashboardReportTabsForRole() {
+  if (state.role === 'Administrator') return ['daily_revenue', 'inventory', 'waste', 'production'];
+  if (state.role === 'Manager') return ['revenue_trend', 'customer_count', 'inventory', 'food_cost'];
+  if (state.role === 'Inventory Clerk') return ['inventory', 'waste'];
+  if (state.role === 'Chef / Kitchen Staff') return ['production'];
+  return [];
+}
+function loadDashboardReportData() {
+  if (state.view !== 'dashboard' || !state.user) return;
+  const [start, end] = dateRangeBounds();
+  if (!start || !end) return;
+  const requests = dashboardReportTabsForRole()
+    .map(reportTab => {
+      const key = reportDataKey(reportTab, start, end, 1);
+      if (reportServerData[key] || reportPendingRequests.has(key)) return null;
+      reportPendingRequests.add(key);
+      const requestVersion = reportDataVersions.get(reportTab) || 0;
+      const closedBillReport = ['daily_revenue', 'revenue_trend', 'customer_count', 'food_cost'].includes(reportTab);
+      return (async () => {
+        try {
+          const data = closedBillReport
+            ? await window.supabaseRecord.posRevenueReport(reportTab, start, end, reportGroupingFor(reportTab), state.reportIncludeWaste, 1, 100)
+            : await window.supabaseRecord.reportAnalytics(reportTab, start, end, state.reportGrouping, state.reportIncludeWaste);
+          if (requestVersion === (reportDataVersions.get(reportTab) || 0)) reportServerData[key] = data;
+        } catch (error) {
+          console.error(`Dashboard ${reportTab} report data could not be loaded.`, error);
+          if (requestVersion === (reportDataVersions.get(reportTab) || 0)) {
+            reportServerData[key] = { error: friendlyRpcError(error) };
+          }
+        } finally {
+          reportPendingRequests.delete(key);
+        }
+      })();
+    })
+    .filter(Boolean);
+  if (requests.length) {
+    Promise.all(requests).then(() => {
+      if (state.view === 'dashboard') render();
+    });
+  }
 }
 function reportTabsForSources(sources = null) {
   if (sources == null) {
@@ -13639,11 +13763,12 @@ async function loadRevenueDashboard(force = false) {
 function initializeReportCharts() {
   const panel = document.querySelector('.report-chart-grid');
   if (!panel) return;
+  const dashboardCharts = panel.classList.contains('dashboard-summary-chart-grid');
   if (!window.Chart) {
     panel.querySelectorAll('canvas').forEach(canvas => {
-      canvas.outerHTML = '<div class="error-state" role="alert">Charts could not load. The report table is still available.</div>';
+      canvas.outerHTML = `<div class="error-state" role="alert">Charts could not load${dashboardCharts ? '.' : '. The report table is still available.'}</div>`;
     });
-    console.error('Chart.js is unavailable; report charts could not be rendered.');
+    console.error(`Chart.js is unavailable; ${dashboardCharts ? 'dashboard' : 'report'} charts could not be rendered.`);
     return;
   }
   const rootStyles = getComputedStyle(document.documentElement);
@@ -13671,7 +13796,7 @@ function initializeReportCharts() {
             data: spec.rows.map(item => Number(item[spec.valueKey])),
             borderColor: circular ? '#FFFFFF' : color,
             backgroundColor: circular ? spec.rows.map((_, index) => palette[index % palette.length]) : spec.type === 'line' ? `${accent}2E` : color,
-            borderWidth: circular ? 2 : 2,
+            borderWidth: circular ? (spec.dashboard ? 3 : 2) : 2,
             fill: spec.type === 'line',
             tension: 0.25,
             borderRadius: spec.type === 'bar' ? 4 : 0,
@@ -13681,6 +13806,7 @@ function initializeReportCharts() {
         options: {
           responsive: true,
           maintainAspectRatio: false,
+          ...(circular && spec.dashboard ? { cutout: '42%' } : {}),
           interaction: { intersect: false, mode: 'index' },
           plugins: {
             legend: circular ? {
@@ -13715,7 +13841,7 @@ function initializeReportCharts() {
       reportCharts.push(chart);
     } catch (error) {
       console.error(`Could not render the ${spec.title} chart.`, error);
-      canvas.outerHTML = '<div class="error-state" role="alert">This chart could not be displayed. The report table is still available.</div>';
+      canvas.outerHTML = `<div class="error-state" role="alert">This chart could not be displayed${dashboardCharts ? '.' : '. The report table is still available.'}</div>`;
     }
   });
 }
@@ -13768,7 +13894,7 @@ async function loadReportData({ preserveCharts = false } = {}) {
         }
         render({ preserveReportCharts: preserveCharts });
       }
-    }
+    } else if (state.view === 'dashboard') render();
   }
 }
 function reportsPage() {
@@ -13783,7 +13909,7 @@ function reportsPage() {
   const tabs = [
     ...revenueTabs.filter(() => canAccessRevenue()),
     ...[['food_cost', 'Food cost'], ['waste', 'Waste'], ['inventory', 'Inventory'], ['production', 'Production']]
-      .filter(([tab]) => tab === 'food_cost' ? canAccessRevenue() : tab === 'inventory' ? ['Administrator', 'Manager', 'Inventory Clerk'].includes(state.role) : tab === 'waste' ? ['Administrator', 'Manager', 'Chef / Kitchen Staff', 'Inventory Clerk'].includes(state.role) : ['Administrator', 'Manager', 'Chef / Kitchen Staff'].includes(state.role))
+      .filter(([tab]) => tab === 'food_cost' ? canAccessRevenue() : tab === 'inventory' ? ['Administrator', 'Manager', 'Inventory Clerk'].includes(state.role) : tab === 'waste' ? ['Administrator', 'Manager', 'Inventory Clerk'].includes(state.role) : ['Administrator', 'Manager', 'Chef / Kitchen Staff'].includes(state.role))
   ];
   if (!tabs.some(([tab]) => tab === state.reportTab)) {
     state.reportTab = tabs[0]?.[0] || 'waste';

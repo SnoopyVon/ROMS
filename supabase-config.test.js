@@ -1192,6 +1192,47 @@ test('faceLogin invokes the face-login function and validates its one-time token
   await assert.rejects(record.faceLogin([0.1]), /valid face scan/);
 });
 
+test('checkFaceRegistration checks the scanned descriptor through the protected user function', async () => {
+  let invocation;
+  const descriptor = Array.from({ length: 128 }, (_, index) => index / 128);
+  const { record } = loadSupabaseRecord(() => ({}), {
+    functions: {
+      async invoke(name, options) {
+        invocation = { name, options };
+        return { data: { registered: false }, error: null };
+      }
+    }
+  });
+
+  const result = await record.checkFaceRegistration(descriptor);
+
+  assert.equal(invocation.name, 'invite-user');
+  assert.equal(invocation.options.body.action, 'check_face');
+  assert.deepEqual(Array.from(invocation.options.body.descriptor), descriptor);
+  assert.equal(result.registered, false);
+
+  const duplicateRecord = loadSupabaseRecord(() => ({}), {
+    functions: {
+      async invoke() {
+        return {
+          data: null,
+          error: {
+            message: 'Edge Function returned a non-2xx status code',
+            context: new Response(JSON.stringify({
+              message: 'This face is already registered and cannot be registered again.',
+              code: 'duplicate_face'
+            }), { status: 409, headers: { 'Content-Type': 'application/json' } })
+          }
+        };
+      }
+    }
+  }).record;
+  await assert.rejects(
+    duplicateRecord.checkFaceRegistration(descriptor),
+    /This face is already registered and cannot be registered again\./
+  );
+});
+
 test('faceLogin distinguishes an unrecognized face from an unreachable function', async () => {
   const descriptor = Array(128).fill(0);
   const noMatchRecord = loadSupabaseRecord(() => ({}), {

@@ -35,7 +35,7 @@ test('face matching scores ID and live descriptors using verification thresholds
   assert.throws(() => faceMatching.compareDescriptors([0], [0]), /missing or invalid/);
 });
 
-test('face login and Add User share the exact instructions and scan sequence', () => {
+test('face login uses only straight, left, and right instructions', () => {
   const straight = { label: 'straight', ratio: 0.2, yaw: 0 };
   const expectedSteps = ['straight', 'left', 'right', 'closer', 'farther'];
   const expectedInstructions = [
@@ -50,7 +50,30 @@ test('face login and Add User share the exact instructions and scan sequence', (
   assert.deepEqual(faceMatching.FACE_SCAN_STEPS.map(step => step.key), expectedSteps);
   assert.deepEqual(faceMatching.LIVE_POSES, faceMatching.FACE_SCAN_STEPS);
   assert.deepEqual(faceMatching.APPLICANT_LIVE_POSES, faceMatching.FACE_SCAN_STEPS);
-  assert.deepEqual(faceMatching.LOGIN_LIVE_POSES, faceMatching.FACE_SCAN_STEPS);
+  assert.deepEqual(faceMatching.LOGIN_LIVE_POSES.map(step => step.key), ['straight', 'left', 'right']);
+  assert.deepEqual(faceMatching.LOGIN_LIVE_POSES.map(step => step.text), [
+    'Look straight.',
+    'Look to the left.',
+    'Look to the right.'
+  ]);
+  assert.notDeepEqual(faceMatching.LOGIN_LIVE_POSES, faceMatching.FACE_SCAN_STEPS);
+  const firstChallenge = faceMatching.createLivePoseChallenge(faceMatching.LIVE_POSES, () => 0);
+  const secondChallenge = faceMatching.createLivePoseChallenge(faceMatching.LIVE_POSES, () => 0.99);
+  assert.equal(firstChallenge[0].key, 'straight');
+  assert.equal(secondChallenge[0].key, 'straight');
+  assert.deepEqual(firstChallenge.map(step => step.key).sort(), expectedSteps.slice().sort());
+  assert.deepEqual(secondChallenge.map(step => step.key).sort(), expectedSteps.slice().sort());
+  assert.notDeepEqual(firstChallenge.map(step => step.key), secondChallenge.map(step => step.key));
+  assert.deepEqual(
+    faceMatching.createLivePoseChallenge(faceMatching.LOGIN_LIVE_POSES, () => 0).map(step => step.key),
+    ['straight', 'left', 'right']
+  );
+  assert.equal(faceMatching.LIVE_PERSON_VERIFICATION_MESSAGE, 'Live person verification required. Images, photos, and screen displays are not allowed.');
+  assert.equal(faceMatching.MIN_LIVE_FACE_BRIGHTNESS, 38);
+  assert.equal(faceMatching.liveLightingIssue({ average: 37.9, clippedRatio: 0 }), 'too_dark');
+  assert.equal(faceMatching.liveLightingIssue({ average: 38, clippedRatio: 0 }), '');
+  assert.equal(faceMatching.liveLightingIssue({ average: 50, clippedRatio: 0 }), '');
+  assert.equal(faceMatching.liveLightingIssue({ average: 216, clippedRatio: 0 }), 'too_bright');
   assert.equal(faceMatching.poseMatches('left', { label: 'straight', yaw: 0.13 }, straight), true);
   assert.equal(faceMatching.poseMatches('left', { label: 'straight', yaw: 0.11 }, straight), false);
   assert.equal(faceMatching.poseMatches('right', { label: 'straight', yaw: -0.13 }, straight), true);

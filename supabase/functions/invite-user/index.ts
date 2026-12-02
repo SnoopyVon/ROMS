@@ -10,6 +10,14 @@ import {
   isSupportedUserAction,
   requiresAdministratorForUserAction,
 } from "./validation.ts";
+import {
+  DUPLICATE_FACE_MESSAGE,
+  hasDuplicateFaceDescriptor,
+} from "./face-templates.ts";
+import {
+  FaceLoginValidationError,
+  parseFaceLoginPayload,
+} from "../face-login/validation.ts";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -21,6 +29,7 @@ const CORS_HEADERS = {
 };
 const MAX_BODY_BYTES = 16_384;
 const INVITE_VALIDITY_DAYS = 7;
+const FACE_TEMPLATE_PAGE_SIZE = 100;
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -157,6 +166,64 @@ function logFailure(
   }));
 }
 
+async function ensureFaceNotRegistered(
+  requestId: string,
+  serviceClient: ReturnType<typeof createServiceClient>,
+  descriptor: number[],
+): Promise<void> {
+  let offset = 0;
+  while (true) {
+    const { data, error } = await serviceClient
+      .from("user_face_templates")
+      .select("descriptor")
+      .order("user_id", { ascending: true })
+      .range(offset, offset + FACE_TEMPLATE_PAGE_SIZE - 1);
+    if (error) {
+      logFailure(requestId, "face_template_duplicate_lookup", error);
+      throw new HttpError(500, "Could not verify existing face registrations.");
+    }
+
+    let duplicate: boolean;
+    try {
+      duplicate = hasDuplicateFaceDescriptor(
+        descriptor,
+        (data ?? []).map((template) => template.descriptor),
+      );
+    } catch (validationError) {
+      logFailure(requestId, "face_template_duplicate_validation", validationError);
+      throw new HttpError(500, "Could not verify existing face registrations.");
+    }
+    if (duplicate) {
+      throw new HttpError(409, DUPLICATE_FACE_MESSAGE, "duplicate_face");
+    }
+    if (!data || data.length < FACE_TEMPLATE_PAGE_SIZE) return;
+    offset += FACE_TEMPLATE_PAGE_SIZE;
+  }
+}
+
+async function checkFaceRegistration(
+  requestId: string,
+  body: JsonRecord,
+  serviceClient: ReturnType<typeof createServiceClient>,
+): Promise<Response> {
+  const allowedFields = new Set(["action", "descriptor"]);
+  if (Object.keys(body).some((key) => !allowedFields.has(key))) {
+    throw new HttpError(400, "The face check contains unsupported fields.");
+  }
+  let descriptor: number[];
+  try {
+    descriptor = parseFaceLoginPayload({ descriptor: body.descriptor })
+      .descriptor;
+  } catch (error) {
+    if (error instanceof FaceLoginValidationError) {
+      throw new HttpError(400, error.message, "invalid_face_descriptor");
+    }
+    throw error;
+  }
+  await ensureFaceNotRegistered(requestId, serviceClient, descriptor);
+  return jsonResponse(200, { registered: false, request_id: requestId });
+}
+
 async function createInvitation(
   requestId: string,
   body: JsonRecord,
@@ -216,6 +283,13 @@ async function createInvitation(
         400,
         "The verified applicant name must match the invitation name.",
         "invalid_verification_record",
+      );
+    }
+    if (verificationRecord.face_descriptor) {
+      await ensureFaceNotRegistered(
+        requestId,
+        serviceClient,
+        verificationRecord.face_descriptor,
       );
     }
   }
@@ -602,7 +676,7 @@ async function createUserAccount(
     throw error;
   }
 
-  let verificationRecord: ReturnType<typeof parseVerificationRecordPayload>;
+  let verificationRecord: ReturnType<typeof parseVerifiedAccountRecord>;
   try {
     verificationRecord = parseVerifiedAccountRecord(
       body.verification_record,
@@ -620,6 +694,13 @@ async function createUserAccount(
       400,
       "ID details and the face match must pass before creating this account.",
       "verification_required",
+    );
+  }
+  if (verificationRecord.face_descriptor) {
+    await ensureFaceNotRegistered(
+      requestId,
+      serviceClient,
+      verificationRecord.face_descriptor,
     );
   }
 
@@ -1474,6 +1555,10 @@ async function handleRequest(request: Request): Promise<Response> {
       supabaseUrl,
       requiredEnv("SUPABASE_SERVICE_ROLE_KEY"),
     );
+
+    if (body.action === "check_face") {
+      return await checkFaceRegistration(requestId, body, serviceClient);
+    }
 
     if (body.action === "invite") {
       return await createInvitation(

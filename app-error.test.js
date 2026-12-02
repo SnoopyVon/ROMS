@@ -16,11 +16,26 @@ vm.runInNewContext(
   context
 );
 
+const dateOffsetStart = appSource.indexOf('function dateOffset(date, offset) {');
+const dateOffsetEnd = appSource.indexOf('\nfunction inventoryMovementPeriods', dateOffsetStart);
+assert.notEqual(dateOffsetStart, -1, 'dateOffset must exist');
+assert.notEqual(dateOffsetEnd, -1, 'dateOffset must end before inventoryMovementPeriods');
+const dateContext = {};
+vm.runInNewContext(
+  `${appSource.slice(dateOffsetStart, dateOffsetEnd)}\nthis.dateOffset = dateOffset;`,
+  dateContext
+);
+
 test('friendlyRpcError formats duplicate product messages', () => {
   assert.equal(
     context.friendlyRpcError({ message: 'A product with this name already exists in the selected category' }),
     'A product with this name already exists in the selected category. Please choose another name or category.'
   );
+});
+
+test('dateOffset supports dashboard date ranges across month and year boundaries', () => {
+  assert.equal(dateContext.dateOffset('2026-12-02', 6), '2026-12-08');
+  assert.equal(dateContext.dateOffset('2026-12-31', 1), '2027-01-01');
 });
 
 test('friendlyRpcError returns database errors without throwing', () => {

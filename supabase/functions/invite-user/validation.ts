@@ -15,6 +15,7 @@ export type InvitableRole = typeof INVITABLE_ROLES[number];
 
 const SUPPORTED_USER_ACTIONS = new Set([
   "invite",
+  "check_face",
   "create_account",
   "resend",
   "accept",
@@ -25,6 +26,7 @@ const SUPPORTED_USER_ACTIONS = new Set([
 ]);
 const ADMIN_USER_ACTIONS = new Set([
   "invite",
+  "check_face",
   "create_account",
   "resend",
   "cancel",
@@ -103,6 +105,10 @@ export interface VerificationRecordPayload {
   selfie_path: string;
   consent_given: true;
   face_descriptor?: number[] | null;
+}
+
+export interface VerifiedAccountRecordPayload extends VerificationRecordPayload {
+  id_number: string;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -418,8 +424,21 @@ export function parseAccountPassword(value: unknown): string {
 export function parseVerifiedAccountRecord(
   value: unknown,
   actorId: string,
-): VerificationRecordPayload {
-  const record = parseVerificationRecordPayload(value, actorId, true);
+): VerifiedAccountRecordPayload {
+  if (!isRecord(value)) {
+    throw new InviteValidationError("A verification record object is required.");
+  }
+  const { id_number: rawIdNumber, ...recordValue } = value;
+  const idNumber = typeof rawIdNumber === "string"
+    ? rawIdNumber.toUpperCase().replace(/[^A-Z0-9]/g, "")
+    : "";
+  if (!idNumber || idNumber.length > 64) {
+    throw new InviteValidationError(
+      "A valid full ID number is required to check for duplicate registrations.",
+    );
+  }
+
+  const record = parseVerificationRecordPayload(recordValue, actorId, true);
   const facePassed = record.face_match_result === "match" &&
     record.face_match_score !== null &&
     record.face_match_score >= 85;
@@ -447,5 +466,5 @@ export function parseVerifiedAccountRecord(
       "Manual review requires a reason and cannot approve a failed face comparison.",
     );
   }
-  return record;
+  return { ...record, id_number: idNumber };
 }
