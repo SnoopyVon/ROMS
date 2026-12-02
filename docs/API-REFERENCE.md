@@ -7,6 +7,7 @@ ROMS uses Supabase as its backend-as-a-service and a small Node.js/Express API f
 ```text
 Browser reservation form
   -> Express POST /api/reservations
+  -> Cloudflare Turnstile Siteverify
   -> Supabase RPC public_create_reservation
   -> Supabase PostgreSQL database
 
@@ -22,9 +23,10 @@ The public reservation page sends new booking requests to the custom API:
 
 | Method and path | Purpose |
 | --- | --- |
-| `POST /api/reservations` | Validate the request shape, call the existing `public_create_reservation` RPC, and return the reservation reference. |
+| `POST /api/reservations` | Validate the request shape, verify the Turnstile token, call the existing `public_create_reservation` RPC, and return the reservation reference. |
+| `POST /api/verify-turnstile` | Verify a Turnstile token for diagnostics. Reservation creation verifies its own token and does not rely on this separate route. |
 
-The Express API uses the Supabase publishable key and does not use a service-role key. PostgreSQL remains authoritative for reservation validation, package pricing, rate limits, and database writes. The database RPC is still granted to `anon` and must remain safe even if a caller bypasses the Express route.
+The Express reservation route uses the server-only Supabase service-role key to call the reservation RPC after successful Turnstile Siteverify validation. The RPC is not executable by `anon` or `authenticated`, preventing browser clients from bypassing the Express security check. The publishable key remains in use for the realtime server. PostgreSQL remains authoritative for reservation validation, package pricing, rate limits, and database writes.
 
 ## Base URL and endpoint meaning
 
@@ -255,7 +257,7 @@ The `reservations` table stores:
 
 Reservation totals and table-capacity checks use `adults + senior_pwd_count + children`. The browser validates whole-number counts; the database enforces a positive total and table capacity. Walk-ins may have no email or phone. Other reservations still require at least one of them, and the application does not fabricate contact details.
 
-The public booking page now submits to `POST /api/reservations`; the Express API calls `POST /rest/v1/rpc/public_create_reservation` with the existing `payload` JSON argument. Website requests remain Pending, use the existing contact/rate-limit validation, default `senior_pwd_count` to `0`, and are tagged `Website` by the database. An optional `package_charge_item_id` and the displayed `package_unit_price` are checked against the active reservation package catalog, then the package is stored with a quantity derived server-side from validated guest categories. `public_list_reservation_packages` returns only active package IDs, names, and catalog prices; direct public reads of the charge-item table remain denied. Without a selected package, buffet rates still apply when the bill is prepared. Staff create or update reservations through the existing `reservations` table endpoint subject to RLS, triggers, and constraints; the optional source is selected from the supported list. From the Reservations page, confirming a pending booking can also assign an eligible table in the same update, or leave it unassigned when no table is chosen.
+The public booking page submits its reservation data and Turnstile token to `POST /api/reservations`; Express validates the token with Cloudflare before calling `POST /rest/v1/rpc/public_create_reservation` with the existing `payload` JSON argument. Missing, invalid, expired, or unverifiable tokens prevent the reservation RPC from running. Website requests remain Pending, use the existing contact/rate-limit validation, default `senior_pwd_count` to `0`, and are tagged `Website` by the database. An optional `package_charge_item_id` and the displayed `package_unit_price` are checked against the active reservation package catalog, then the package is stored with a quantity derived server-side from validated guest categories. `public_list_reservation_packages` returns only active package IDs, names, and catalog prices; direct public reads of the charge-item table remain denied. Without a selected package, buffet rates still apply when the bill is prepared. Staff create or update reservations through the existing `reservations` table endpoint subject to RLS, triggers, and constraints; the optional source is selected from the supported list. From the Reservations page, confirming a pending booking can also assign an eligible table in the same update, or leave it unassigned when no table is chosen.
 
 Example:
 

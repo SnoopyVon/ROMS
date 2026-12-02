@@ -162,7 +162,33 @@ function renderPublicReservationStep(form, step, focusHeading = true) {
   });
   form.querySelector('[data-reservation-step-count]').textContent = `Step ${currentStep} of 4`;
   updatePublicReservationSummary(form);
+  if (currentStep === 4) renderPublicTurnstile(form);
   if (focusHeading) form.querySelector(`[data-reservation-step-panel="${currentStep}"] h3`)?.focus();
+}
+function setPublicTurnstileMessage(form, message) {
+  const status = form.querySelector('[data-turnstile-error]');
+  if (!status) return;
+  status.textContent = message;
+  status.hidden = !message;
+}
+function renderPublicTurnstile(form) {
+  const widget = form.querySelector('.cf-turnstile');
+  if (!widget || widget.dataset.turnstileWidgetId) return;
+  const sitekey = widget.dataset.sitekey?.trim();
+  if (!sitekey || sitekey === 'YOUR_SITE_KEY') {
+    setPublicTurnstileMessage(form, 'The reservation security check is not configured.');
+    return;
+  }
+  if (typeof window.turnstile?.render !== 'function') {
+    setPublicTurnstileMessage(form, 'The reservation security check could not load. Refresh the page and try again.');
+    return;
+  }
+  widget.dataset.turnstileWidgetId = window.turnstile.render(widget, {
+    sitekey,
+    callback: () => setPublicTurnstileMessage(form, ''),
+    'expired-callback': () => setPublicTurnstileMessage(form, 'The security check expired. Please complete it again.'),
+    'error-callback': () => setPublicTurnstileMessage(form, 'The security check failed to load. Refresh the page and try again.')
+  });
 }
 function validatePublicReservationStep(form, step) {
   const panel = form.querySelector(`[data-reservation-step-panel="${step}"]`);
@@ -354,6 +380,8 @@ function reservation() {
             <div><dt>Special requests</dt><dd data-review="requests"></dd></div>
           </dl>
           <p class="reservation-approval-note">Sending this request does not confirm your table. The restaurant will review it and update its status.</p>
+          <div class="cf-turnstile" data-sitekey="0x4AAAAAAGbI-GJIh5oUJc7i"></div>
+          <p class="reservation-step-error" data-turnstile-error role="alert" hidden></p>
           <div class="reservation-step-actions"><button type="button" class="outline" data-reservation-back>← Your details</button><button type="submit" class="primary">Request reservation ↗</button></div>
         </section>
       </form>
@@ -466,6 +494,15 @@ function bind() {
       cooldownMessage.textContent = `Please wait ${seconds} seconds before submitting another reservation.`;
       return;
     }
+    const turnstileWidget = formElement.querySelector('.cf-turnstile');
+    const turnstileWidgetId = turnstileWidget?.dataset.turnstileWidgetId;
+    const turnstileToken = turnstileWidgetId && typeof window.turnstile?.getResponse === 'function'
+      ? window.turnstile.getResponse(turnstileWidgetId)
+      : '';
+    if (!turnstileToken) {
+      setPublicTurnstileMessage(formElement, 'Complete the security check before submitting your reservation.');
+      return;
+    }
     const submit = formElement.querySelector('button[type="submit"],button:not([type])');
     const restoreButton = setPublicButtonBusy(submit, 'Sending reservation…');
     if (!restoreButton) return;
@@ -497,7 +534,8 @@ function bind() {
         occasion: form.get('occasion'),
         preference: String(form.get('preference')).trim() || 'Any available table',
         request: form.get('requests'),
-        website: form.get('website')
+        website: form.get('website'),
+        turnstileToken
       });
       const reference = typeof reservation === 'string' ? reservation : reservation.id || reservation.reference;
       if (!reference) throw new Error('The reservation was submitted but no reference was returned.');
@@ -521,6 +559,9 @@ function bind() {
         });
     } catch (error) {
       console.error('Public reservation could not be submitted.', error);
+      if (turnstileWidgetId && typeof window.turnstile?.reset === 'function') {
+        window.turnstile.reset(turnstileWidgetId);
+      }
       let message = formElement.querySelector('.form-error');
       if (!message) {
         message = document.createElement('p');

@@ -5,7 +5,7 @@ The Node.js/Express API currently handles public reservation creation. It calls 
 ## Requirements
 
 - Node.js 22 or later
-- The ROMS Supabase project URL and publishable key
+- The ROMS Supabase project URL, publishable key, and service-role key
 - The matching Supabase migrations deployed to the project
 
 ## Run locally
@@ -17,7 +17,7 @@ npm install
 Copy-Item .env.example .env
 ```
 
-Edit `.env` and set `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY`. The publishable key is not a secret, but keep privileged service-role keys out of this API and out of all browser code.
+Edit `.env` and set `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, and `TURNSTILE_SECRET_KEY`. The Node API uses the service-role key only for its server-side reservation RPC; never expose it to browser code or Git. The publishable key remains necessary for the realtime server. For local testing, use Cloudflare's matching Turnstile test sitekey and secret key.
 
 Start the API:
 
@@ -25,7 +25,9 @@ Start the API:
 npm run dev
 ```
 
-The API listens on `http://127.0.0.1:3000`. Serve `frontend/landing-page/public.html` locally on port `5501` (for example, with VS Code Live Server). The browser API base URL defaults to `http://127.0.0.1:3000` for localhost and can be overridden by setting `window.ROMS_API_BASE_URL` before loading `frontend/api-config.js`.
+The API listens on `http://127.0.0.1:3000`. Serve `index.html` or `frontend/landing-page/public.html` locally on port `5501` (for example, with VS Code Live Server). Both pages load `frontend/api-config.js` before their application clients. On localhost it defaults to `http://127.0.0.1:3000`.
+
+For deployment, set the `roms-api-base-url` meta tag in each served page to the externally reachable Node.js backend origin, or define `window.ROMS_API_BASE_URL` before loading `frontend/api-config.js`. This is frontend runtime configuration and is not read from the Node process `.env`. A blank production value deliberately disables Socket.IO rather than silently connecting to the frontend origin. If frontend and backend share an origin, configure that origin explicitly. Include the exact frontend origins in the Node server's `FRONTEND_ORIGINS`.
 
 The API accepts browser origins listed in `FRONTEND_ORIGINS` (comma-separated). If the local static server uses another port, add its exact origin to that setting and restart the API.
 
@@ -63,7 +65,7 @@ Example request body:
 }
 ```
 
-The database function still grants `anon` execution for compatibility and must remain safe independently of Express. It performs the authoritative guest-count, reservation-window, package-price, contact, and rate-limit checks. Express sends the client IP header derived from `req.ip` so the database's IP rate limit continues to distinguish callers. The default `TRUST_PROXY_HOPS=0` is appropriate for local development. In a deployment behind a known reverse proxy, set it to the exact trusted proxy hop count and prevent direct untrusted access to the API host.
+The database function is executable only by `service_role`, preventing browser clients from bypassing Turnstile by calling the RPC directly. Express invokes it only after successful Siteverify validation. PostgreSQL still performs the authoritative guest-count, reservation-window, package-price, contact, and rate-limit checks. Express sends the client IP header derived from `req.ip` so the database's IP rate limit continues to distinguish callers. The default `TRUST_PROXY_HOPS=0` is appropriate for local development. In a deployment behind a known reverse proxy, set it to the exact trusted proxy hop count and prevent direct untrusted access to the API host.
 
 The API binds to `127.0.0.1` by default for local development. Set `HOST=0.0.0.0` only when the hosting environment requires the process to bind to its container/network interface.
 

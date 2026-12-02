@@ -37,8 +37,16 @@
 
   function connect(session) {
     if (!session?.access_token) return disconnect();
+    const apiBaseUrl = typeof root.ROMS_API_BASE_URL === 'string'
+      ? root.ROMS_API_BASE_URL.trim().replace(/\/+$/, '')
+      : '';
+    if (!apiBaseUrl) {
+      disconnect();
+      console.error('Socket.IO backend URL is not configured.');
+      return;
+    }
     if (socket) socket.disconnect();
-    socket = root.io(String(root.ROMS_API_BASE_URL || root.location.origin).replace(/\/+$/, ''), {
+    socket = root.io(apiBaseUrl, {
       auth: { token: session.access_token },
       transports: ['websocket', 'polling']
     });

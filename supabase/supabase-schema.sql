@@ -3378,7 +3378,7 @@ grant execute on function public.has_app_role(text[]) to authenticated;
 revoke all on function public.save_recipe(jsonb, timestamptz) from public, anon;
 grant execute on function public.save_recipe(jsonb, timestamptz) to authenticated;
 revoke all on function public.public_create_reservation(jsonb) from public;
-grant execute on function public.public_create_reservation(jsonb) to anon, authenticated;
+grant execute on function public.public_create_reservation(jsonb) to service_role;
 revoke all on function public.public_get_reservation_status(text, text) from public;
 grant execute on function public.public_get_reservation_status(text, text) to anon, authenticated;
 -- PHASE 3: RPC callers are checked inside the security-definer functions.
@@ -3401,7 +3401,7 @@ revoke all on function public.write_audit_log() from public, anon, authenticated
 revoke all on function public.save_recipe(jsonb, timestamptz) from public, anon;
 grant execute on function public.save_recipe(jsonb, timestamptz) to authenticated;
 revoke all on function public.public_create_reservation(jsonb) from public;
-grant execute on function public.public_create_reservation(jsonb) to anon, authenticated;
+grant execute on function public.public_create_reservation(jsonb) to service_role;
 revoke all on function public.public_get_reservation_status(text, text) from public;
 grant execute on function public.public_get_reservation_status(text, text) to anon, authenticated;
 

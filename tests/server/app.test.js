@@ -3,7 +3,7 @@ const http = require('node:http');
 const { once } = require('node:events');
 const test = require('node:test');
 const { io: connectSocket } = require('socket.io-client');
-const { createApp } = require('../../server/app');
+const { createApp, createTurnstileVerifier } = require('../../server/app');
 const {
   BUSINESS_EVENT_ROLES,
   broadcastRealtimeEvent,
@@ -28,8 +28,18 @@ const validPayload = {
   occasion: 'Birthday',
   preference: 'Window table',
   request: 'No peanuts',
-  website: ''
+  website: '',
+  turnstileToken: 'test-turnstile-token'
 };
+
+function createTestApp(options = {}) {
+  return createApp({
+    turnstileVerifier: async token => token === validPayload.turnstileToken
+      ? { verified: true }
+      : { verified: false, status: 403, error: 'Captcha verification failed.' },
+    ...options
+  });
+}
 
 async function withServer(app, callback) {
   const server = app.listen(0, '127.0.0.1');
@@ -56,7 +66,7 @@ test('reservation endpoint maps the request to the existing Supabase RPC', async
   let rpcCall;
   let clientIp;
   let realtimePayload;
-  const app = createApp({
+  const app = createTestApp({
     allowedOrigins: ['http://localhost:5501'],
     onReservationCreated(payload) {
       realtimePayload = payload;
@@ -107,7 +117,7 @@ test('reservation endpoint maps the request to the existing Supabase RPC', async
 
 test('reservation endpoint rejects malformed requests without calling Supabase', async () => {
   let rpcCalled = false;
-  const app = createApp({
+  const app = createTestApp({
     reservationClientFactory() {
       return {
         async rpc() {
@@ -127,8 +137,174 @@ test('reservation endpoint rejects malformed requests without calling Supabase',
   assert.equal(rpcCalled, false);
 });
 
-test('reservation endpoint returns database validation errors to the form', async () => {
+test('reservation endpoint rejects Turnstile failures before calling Supabase', async () => {
+  let rpcCalled = false;
+  const app = createTestApp({
+    turnstileVerifier: async () => ({
+      verified: false,
+      status: 403,
+      error: 'Captcha verification failed.'
+    }),
+    reservationClientFactory() {
+      return {
+        async rpc() {
+          rpcCalled = true;
+          return { data: 'unexpected', error: null };
+        }
+      };
+    }
+  });
+
+  await withServer(app, async baseUrl => {
+    const response = await postReservation(baseUrl, validPayload);
+    assert.equal(response.status, 403);
+    assert.deepEqual(await response.json(), { error: 'Captcha verification failed.' });
+  });
+
+  assert.equal(rpcCalled, false);
+});
+
+test('reservation endpoint accepts only verified Turnstile tokens before calling Supabase', async () => {
+  let rpcCalls = 0;
+  const siteverifyTokens = [];
   const app = createApp({
+    reservationClientFactory: () => ({
+      async rpc() {
+        rpcCalls += 1;
+        return { data: 'RSV-VALID', error: null };
+      }
+    }),
+    turnstileVerifier: createTurnstileVerifier({
+      secretKey: 'server-only-test-secret',
+      fetchImpl: async (url, options) => {
+        const token = options.body.get('response');
+        siteverifyTokens.push(token);
+        return {
+          ok: true,
+          json: async () => token === 'valid-token'
+            ? { success: true }
+            : {
+              success: false,
+              'error-codes': token === 'expired-token'
+                ? ['timeout-or-duplicate']
+                : ['invalid-input-response']
+            }
+        };
+      }
+    })
+  });
+
+  await withServer(app, async baseUrl => {
+    const missingPayload = { ...validPayload };
+    delete missingPayload.turnstileToken;
+    const missingResponse = await postReservation(baseUrl, missingPayload);
+    assert.equal(missingResponse.status, 400);
+
+    const invalidResponse = await postReservation(baseUrl, {
+      ...validPayload,
+      turnstileToken: 'invalid-token'
+    });
+    assert.equal(invalidResponse.status, 403);
+
+    const expiredResponse = await postReservation(baseUrl, {
+      ...validPayload,
+      turnstileToken: 'expired-token'
+    });
+    assert.equal(expiredResponse.status, 403);
+
+    const validResponse = await postReservation(baseUrl, {
+      ...validPayload,
+      turnstileToken: 'valid-token'
+    });
+    assert.equal(validResponse.status, 201);
+    assert.deepEqual(await validResponse.json(), { reference: 'RSV-VALID' });
+  });
+
+  assert.deepEqual(siteverifyTokens, ['invalid-token', 'expired-token', 'valid-token']);
+  assert.equal(rpcCalls, 1);
+});
+
+test('reservation endpoint fails closed when Turnstile is not configured', async () => {
+  let rpcCalled = false;
+  const app = createTestApp({
+    turnstileVerifier: createTurnstileVerifier({
+      secretKey: '',
+      fetchImpl: async () => {
+        throw new Error('Siteverify must not be called without a secret.');
+      }
+    }),
+    reservationClientFactory() {
+      return {
+        async rpc() {
+          rpcCalled = true;
+          return { data: 'unexpected', error: null };
+        }
+      };
+    }
+  });
+
+  await withServer(app, async baseUrl => {
+    const response = await postReservation(baseUrl, validPayload);
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), {
+      error: 'Turnstile verification is not configured.'
+    });
+  });
+
+  assert.equal(rpcCalled, false);
+});
+
+test('Turnstile verifier sends the token and requester IP to Cloudflare using its server secret', async () => {
+  let verificationRequest;
+  const verifyTurnstile = createTurnstileVerifier({
+    secretKey: 'server-only-test-secret',
+    fetchImpl: async (url, options) => {
+      verificationRequest = { url, options };
+      return { ok: true, json: async () => ({ success: true }) };
+    }
+  });
+
+  assert.deepEqual(
+    await verifyTurnstile('test-turnstile-token', '198.51.100.10'),
+    { verified: true }
+  );
+  assert.equal(
+    verificationRequest.url,
+    'https://challenges.cloudflare.com/turnstile/v0/siteverify'
+  );
+  assert.equal(verificationRequest.options.method, 'POST');
+  assert.equal(verificationRequest.options.headers['Content-Type'], 'application/x-www-form-urlencoded');
+  assert.equal(verificationRequest.options.body.get('secret'), 'server-only-test-secret');
+  assert.equal(verificationRequest.options.body.get('response'), 'test-turnstile-token');
+  assert.equal(verificationRequest.options.body.get('remoteip'), '198.51.100.10');
+});
+
+test('Turnstile verifier rejects missing tokens and unsuccessful Siteverify responses', async () => {
+  let fetchCalls = 0;
+  const verifyTurnstile = createTurnstileVerifier({
+    secretKey: 'server-only-test-secret',
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      return { ok: true, json: async () => ({ success: false }) };
+    }
+  });
+
+  assert.deepEqual(await verifyTurnstile('', '127.0.0.1'), {
+    verified: false,
+    status: 400,
+    error: 'A Turnstile token is required.'
+  });
+  assert.equal(fetchCalls, 0);
+  assert.deepEqual(await verifyTurnstile('rejected-token', '127.0.0.1'), {
+    verified: false,
+    status: 403,
+    error: 'Captcha verification failed.'
+  });
+  assert.equal(fetchCalls, 1);
+});
+
+test('reservation endpoint returns database validation errors to the form', async () => {
+  const app = createTestApp({
     reservationClientFactory: () => ({
       async rpc() {
         return { data: null, error: { code: 'P0001', message: 'A valid phone number is required' } };
@@ -144,7 +320,7 @@ test('reservation endpoint returns database validation errors to the form', asyn
 });
 
 test('reservation endpoint hides unexpected Supabase errors', async () => {
-  const app = createApp({
+  const app = createTestApp({
     reservationClientFactory: () => ({
       async rpc() {
         return { data: null, error: { code: '08006', message: 'internal connection details' } };
@@ -180,9 +356,9 @@ test('reservation endpoint sends a trusted client IP to the Supabase RPC', async
   supabaseServer.listen(0, '127.0.0.1');
   await once(supabaseServer, 'listening');
   const supabaseAddress = supabaseServer.address();
-  const app = createApp({
+  const app = createTestApp({
     supabaseUrl: `http://127.0.0.1:${supabaseAddress.port}`,
-    supabasePublishableKey: 'test-publishable-key'
+    supabaseServiceRoleKey: 'test-service-role-key'
   });
 
   try {
@@ -203,7 +379,7 @@ test('reservation endpoint sends a trusted client IP to the Supabase RPC', async
   assert.equal(supabaseRequest.url, '/rest/v1/rpc/public_create_reservation');
   assert.ok(supabaseRequest.headers['x-forwarded-for'].includes('127.0.0.1'));
   assert.notEqual(supabaseRequest.headers['x-forwarded-for'], '203.0.113.9');
-  assert.equal(supabaseRequest.headers.apikey, 'test-publishable-key');
+  assert.equal(supabaseRequest.headers.apikey, 'test-service-role-key');
   assert.equal(supabaseRequest.body.payload.reservation_date, validPayload.date);
 });
 

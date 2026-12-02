@@ -70,16 +70,77 @@ function toReservationRpcPayload(payload) {
   };
 }
 
+function createTurnstileVerifier({
+  secretKey = process.env.TURNSTILE_SECRET_KEY,
+  fetchImpl = fetch
+} = {}) {
+  return async function verifyTurnstileToken(token, clientIp) {
+    if (!secretKey) {
+      return {
+        verified: false,
+        status: 503,
+        error: 'Turnstile verification is not configured.'
+      };
+    }
+
+    const responseToken = typeof token === 'string' ? token.trim() : '';
+    if (!responseToken) {
+      return {
+        verified: false,
+        status: 400,
+        error: 'A Turnstile token is required.'
+      };
+    }
+    if (responseToken.length > 2048) {
+      return {
+        verified: false,
+        status: 400,
+        error: 'The Turnstile token is invalid.'
+      };
+    }
+
+    try {
+      const form = new URLSearchParams();
+      form.set('secret', secretKey);
+      form.set('response', responseToken);
+      if (clientIp) form.set('remoteip', clientIp);
+      const verification = await fetchImpl('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: form,
+        signal: AbortSignal.timeout(5000)
+      });
+      const result = await verification.json();
+      if (!verification.ok || result?.success !== true) {
+        return {
+          verified: false,
+          status: 403,
+          error: 'Captcha verification failed.'
+        };
+      }
+      return { verified: true };
+    } catch (error) {
+      console.error('Turnstile verification failed.', error?.name || 'unknown_error');
+      return {
+        verified: false,
+        status: 502,
+        error: 'Captcha verification is temporarily unavailable.'
+      };
+    }
+  };
+}
+
 function createApp({
   supabaseUrl = process.env.SUPABASE_URL,
-  supabasePublishableKey = process.env.SUPABASE_PUBLISHABLE_KEY,
+  supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY,
   allowedOrigins = [],
   trustProxyHops = 0,
   reservationClientFactory,
+  turnstileVerifier = createTurnstileVerifier(),
   onReservationCreated
 } = {}) {
-  if (!reservationClientFactory && (!supabaseUrl || !supabasePublishableKey)) {
-    throw new Error('SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY must be configured.');
+  if (!reservationClientFactory && (!supabaseUrl || !supabaseServiceRoleKey)) {
+    throw new Error('SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be configured.');
   }
   if (!Number.isInteger(trustProxyHops) || trustProxyHops < 0) {
     throw new Error('TRUST_PROXY_HOPS must be a non-negative integer.');
@@ -87,7 +148,7 @@ function createApp({
 
   const createReservationClient = reservationClientFactory || (clientIp => createClient(
     supabaseUrl,
-    supabasePublishableKey,
+    supabaseServiceRoleKey,
     {
       auth: {
         autoRefreshToken: false,
@@ -124,6 +185,14 @@ function createApp({
       return response.status(400).json({
         error: 'A valid reservation name, date, time, and guest count are required.'
       });
+    }
+
+    const turnstileResult = await turnstileVerifier(
+      request.body.turnstileToken,
+      request.ip
+    );
+    if (!turnstileResult.verified) {
+      return response.status(turnstileResult.status).json({ error: turnstileResult.error });
     }
 
     let result;
@@ -168,34 +237,11 @@ function createApp({
   });
 
   app.post('/api/verify-turnstile', async (request, response) => {
-    const secret = process.env.TURNSTILE_SECRET_KEY;
-    const token = typeof request.body?.token === 'string' ? request.body.token.trim() : '';
-    if (!secret) {
-      return response.status(503).json({ error: 'Turnstile verification is not configured.' });
+    const result = await turnstileVerifier(request.body?.token, request.ip);
+    if (!result.verified) {
+      return response.status(result.status).json({ error: result.error });
     }
-    if (!token) {
-      return response.status(400).json({ error: 'A Turnstile token is required.' });
-    }
-
-    try {
-      const form = new URLSearchParams();
-      form.set('secret', secret);
-      form.set('response', token);
-      if (request.ip) form.set('remoteip', request.ip);
-      const verification = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: form
-      });
-      const result = await verification.json();
-      if (!verification.ok || result.success !== true) {
-        return response.status(403).json({ error: 'Captcha verification failed.' });
-      }
-      return response.status(200).json({ verified: true });
-    } catch (error) {
-      console.error('Turnstile verification failed.', error?.name || 'unknown_error');
-      return response.status(502).json({ error: 'Captcha verification is temporarily unavailable.' });
-    }
+    return response.status(200).json({ verified: true });
   });
 
   app.get('/api/health', (request, response) => {
@@ -220,4 +266,4 @@ function createApp({
   return app;
 }
 
-module.exports = { createApp };
+module.exports = { createApp, createTurnstileVerifier };

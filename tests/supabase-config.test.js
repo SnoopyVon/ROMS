@@ -696,7 +696,8 @@ test('public reservation submission calls Express with the reservation form payl
     occasion: 'Birthday',
     request: 'Window seat near the garden',
     packageChargeItemId: 'package-a-id',
-    packageUnitPrice: 0
+    packageUnitPrice: 0,
+    turnstileToken: 'test-turnstile-token'
   }))), { reference: 'RSV-1' });
   assert.equal(request.url, 'http://localhost:3000/api/reservations');
   assert.equal(request.options.method, 'POST');
@@ -714,7 +715,8 @@ test('public reservation submission calls Express with the reservation form payl
     occasion: 'Birthday',
     request: 'Window seat near the garden',
     packageChargeItemId: 'package-a-id',
-    packageUnitPrice: 0
+    packageUnitPrice: 0,
+    turnstileToken: 'test-turnstile-token'
   });
 });
 

@@ -42,6 +42,8 @@ For an existing Phase 8 database, also run [`phase8_product_details_upgrade.sql`
 
 For databases that already have Phase 8 applied and expose inventory batches to Chef / Kitchen Staff as required by the production board, run [`058_kitchen_inventory_batch_read.sql`](../supabase/058_kitchen_inventory_batch_read.sql). This migration changes only the read policy for `inventory_batches`; it does not grant write access. Verify the change with [`058_kitchen_inventory_batch_read_acceptance.sql`](../supabase/058_kitchen_inventory_batch_read_acceptance.sql).
 
+For server-enforced Turnstile protection on public reservations, apply [`062_require_turnstile_for_public_reservations.sql`](../supabase/062_require_turnstile_for_public_reservations.sql) after migration 061, then run [`062_require_turnstile_for_public_reservations_acceptance.sql`](../supabase/062_require_turnstile_for_public_reservations_acceptance.sql). The reservation RPC is restricted to `service_role`; deploy Express with `SUPABASE_SERVICE_ROLE_KEY` configured as a server-side secret.
+
 After it runs:
 
 1. Inspect `public.inventory_migration_issues` for products with unknown unit conversions, duplicate product names, and legacy production rows without a recipe mapping. Resolve each issue before relying on converted quantities or migrated recipe versions.
