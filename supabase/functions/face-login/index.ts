@@ -1,9 +1,13 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 import {
   classifyFaceSimilarity,
+  createFaceLoginChallengeActions,
   faceDescriptorDistance,
+  FaceLoginChallengeAction,
   FaceLoginValidationError,
-  parseFaceLoginPayload,
+  isFaceLoginChallengeExpired,
+  parseFaceLoginRequest,
+  validateFaceLoginChallengeResponse,
 } from "./validation.ts";
 
 const CORS_HEADERS = {
@@ -16,6 +20,7 @@ const CORS_HEADERS = {
 };
 const MAX_BODY_BYTES = 4096;
 const MAX_ATTEMPTS = 10;
+const MAX_CHALLENGE_REQUESTS = 30;
 const RATE_WINDOW_SECONDS = 600;
 const PROFILE_BATCH_SIZE = 200;
 
@@ -81,8 +86,13 @@ function requestIp(request: Request): string {
     "unknown";
 }
 
-async function hashIp(ip: string, serviceRoleKey: string): Promise<string> {
-  const bytes = new TextEncoder().encode(`${serviceRoleKey}:${ip}`);
+async function hashIp(
+  ip: string,
+  serviceRoleKey: string,
+  scope = "",
+): Promise<string> {
+  const scopedIp = scope ? `${scope}:${ip}` : ip;
+  const bytes = new TextEncoder().encode(`${serviceRoleKey}:${scopedIp}`);
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return Array.from(
     new Uint8Array(digest),
@@ -156,13 +166,15 @@ async function checkRateLimit(
   serviceClient: ReturnType<typeof createServiceClient>,
   serviceRoleKey: string,
   requestId: string,
+  limit = MAX_ATTEMPTS,
+  scope = "",
 ): Promise<void> {
-  const ipHash = await hashIp(requestIp(request), serviceRoleKey);
+  const ipHash = await hashIp(requestIp(request), serviceRoleKey, scope);
   const { data: allowed, error } = await serviceClient.rpc(
     "costtrack_check_face_login_rate_limit",
     {
       p_ip_hash: ipHash,
-      p_limit: MAX_ATTEMPTS,
+      p_limit: limit,
       p_window_seconds: RATE_WINDOW_SECONDS,
     },
   );
@@ -179,11 +191,100 @@ async function checkRateLimit(
   }
 }
 
+async function issueFaceLoginChallenge(
+  request: Request,
+  serviceClient: ReturnType<typeof createServiceClient>,
+  serviceRoleKey: string,
+  requestId: string,
+): Promise<Response> {
+  const actions = createFaceLoginChallengeActions();
+  const ipHash = await hashIp(
+    requestIp(request),
+    serviceRoleKey,
+    "face-login-challenge",
+  );
+  const { data, error } = await serviceClient.rpc(
+    "costtrack_create_face_login_challenge",
+    {
+      p_action_sequence: actions,
+      p_ip_hash: ipHash,
+    },
+  );
+  if (error) {
+    logFailure(requestId, "challenge_issue", error);
+    throw new HttpError(500, "Face sign-in is temporarily unavailable.");
+  }
+  const challenge = Array.isArray(data) ? data[0] : null;
+  if (
+    !challenge ||
+    typeof challenge.challenge_id !== "string" ||
+    !Array.isArray(challenge.action_sequence) ||
+    challenge.action_sequence.some((action: unknown) =>
+      typeof action !== "string"
+    ) ||
+    typeof challenge.expires_at !== "string"
+  ) {
+    logFailure(
+      requestId,
+      "challenge_issue",
+      new Error("The challenge database response is invalid."),
+    );
+    throw new HttpError(500, "Face sign-in is temporarily unavailable.");
+  }
+  return jsonResponse(200, {
+    challenge_id: challenge.challenge_id,
+    actions: challenge.action_sequence,
+    expires_at: challenge.expires_at,
+    request_id: requestId,
+  });
+}
+
+async function consumeFaceLoginChallenge(
+  request: Request,
+  serviceClient: ReturnType<typeof createServiceClient>,
+  serviceRoleKey: string,
+  challengeId: string,
+  requestId: string,
+): Promise<FaceLoginChallengeAction[]> {
+  const ipHash = await hashIp(
+    requestIp(request),
+    serviceRoleKey,
+    "face-login-challenge",
+  );
+  const { data, error } = await serviceClient.rpc(
+    "costtrack_consume_face_login_challenge",
+    {
+      p_challenge_id: challengeId,
+      p_ip_hash: ipHash,
+    },
+  );
+  if (error) {
+    logFailure(requestId, "challenge_consume", error);
+    throw new HttpError(500, "Face sign-in is temporarily unavailable.");
+  }
+  const challenge = Array.isArray(data) ? data[0] : null;
+  if (
+    !challenge ||
+    !Array.isArray(challenge.action_sequence) ||
+    typeof challenge.expires_at !== "string" ||
+    isFaceLoginChallengeExpired(challenge.expires_at)
+  ) {
+    throw new HttpError(
+      401,
+      "The face challenge expired or was already used. Start a new scan.",
+      "challenge_invalid",
+    );
+  }
+  return challenge.action_sequence as FaceLoginChallengeAction[];
+}
+
 async function findMatchingProfile(
   serviceClient: ReturnType<typeof createServiceClient>,
   descriptor: number[],
   requestId: string,
-): Promise<{ status: "match"; email: string } | { status: "partial_match" } | null> {
+): Promise<
+  { status: "match"; email: string } | { status: "partial_match" } | null
+> {
   const matches: Array<{ email: string }> = [];
   let partialMatches = 0;
   for (let offset = 0;; offset += PROFILE_BATCH_SIZE) {
@@ -235,7 +336,7 @@ async function findMatchingProfile(
   return { status: "partial_match" };
 }
 
-async function handleRequest(request: Request): Promise<Response> {
+export async function handleRequest(request: Request): Promise<Response> {
   if (request.method === "OPTIONS") {
     return new Response("ok", { headers: CORS_HEADERS });
   }
@@ -250,7 +351,7 @@ async function handleRequest(request: Request): Promise<Response> {
     const body = await readJsonBody(request);
     let payload;
     try {
-      payload = parseFaceLoginPayload(body);
+      payload = parseFaceLoginRequest(body);
     } catch (error) {
       if (error instanceof FaceLoginValidationError) {
         throw new HttpError(400, error.message);
@@ -259,7 +360,46 @@ async function handleRequest(request: Request): Promise<Response> {
     }
 
     const serviceClient = createServiceClient(url, serviceRoleKey);
+    if (payload.action === "challenge") {
+      await checkRateLimit(
+        request,
+        serviceClient,
+        serviceRoleKey,
+        requestId,
+        MAX_CHALLENGE_REQUESTS,
+        "face-login-challenge",
+      );
+      return await issueFaceLoginChallenge(
+        request,
+        serviceClient,
+        serviceRoleKey,
+        requestId,
+      );
+    }
+
     await checkRateLimit(request, serviceClient, serviceRoleKey, requestId);
+    const expectedActions = await consumeFaceLoginChallenge(
+      request,
+      serviceClient,
+      serviceRoleKey,
+      payload.challenge_id,
+      requestId,
+    );
+    try {
+      validateFaceLoginChallengeResponse(
+        expectedActions,
+        payload.challenge_response,
+      );
+    } catch (error) {
+      if (error instanceof FaceLoginValidationError) {
+        throw new HttpError(
+          401,
+          "The face challenge response could not be verified. Start a new scan.",
+          "challenge_invalid",
+        );
+      }
+      throw error;
+    }
     const profileMatch = await findMatchingProfile(
       serviceClient,
       payload.descriptor,
@@ -314,4 +454,4 @@ async function handleRequest(request: Request): Promise<Response> {
   }
 }
 
-Deno.serve(handleRequest);
+if (import.meta.main) Deno.serve(handleRequest);

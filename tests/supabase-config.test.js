@@ -1310,9 +1310,66 @@ test('inviteUser calls the Edge Function with normalized invitation fields', asy
   assert.deepEqual(Array.from(inviteRoles), ['Manager', 'Receptionist', 'Inventory Clerk', 'Chef / Kitchen Staff']);
 });
 
-test('faceLogin invokes the face-login function and validates its one-time token response', async () => {
+test('createFaceLoginChallenge accepts a valid one-time server challenge', async () => {
+  let invocation;
+  const { record, timers } = loadSupabaseRecord(() => ({}), {
+    functions: {
+      async invoke(name, options) {
+        invocation = { name, options };
+        return {
+          data: {
+            challenge_id: '8a7fbe8e-ec7e-41f2-9fb5-b7d77fca347c',
+            actions: ['left', 'right'],
+            expires_at: '2027-01-15T12:02:00Z'
+          },
+          error: null
+        };
+      }
+    }
+  });
+
+  const result = await record.createFaceLoginChallenge();
+
+  assert.equal(invocation.name, 'face-login');
+  assert.deepEqual(JSON.parse(JSON.stringify(invocation.options.body)), { action: 'challenge' });
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), {
+    challengeId: '8a7fbe8e-ec7e-41f2-9fb5-b7d77fca347c',
+    actions: ['left', 'right'],
+    expiresAt: '2027-01-15T12:02:00Z'
+  });
+  assert.equal(timers.size, 0);
+});
+
+test('createFaceLoginChallenge rejects malformed challenge responses', async () => {
+  const { record } = loadSupabaseRecord(() => ({}), {
+    functions: {
+      async invoke() {
+        return {
+          data: {
+            challenge_id: 'invalid',
+            actions: ['left', 'left'],
+            expires_at: 'not-a-date'
+          },
+          error: null
+        };
+      }
+    }
+  });
+
+  await assert.rejects(record.createFaceLoginChallenge(), /invalid challenge/);
+});
+
+test('faceLogin submits descriptor and server-validated challenge evidence', async () => {
   let invocation;
   const descriptor = Array.from({ length: 128 }, (_, index) => index / 128);
+  const challengeId = '8a7fbe8e-ec7e-41f2-9fb5-b7d77fca347c';
+  const challengeResponse = {
+    baseline: { yaw: 0, face_ratio: 0.2 },
+    steps: [
+      { action: 'left', yaw: 0.14 },
+      { action: 'right', yaw: -0.14 }
+    ]
+  };
   const { record, timers } = loadSupabaseRecord(() => ({}), {
     functions: {
       async invoke(name, options) {
@@ -1322,13 +1379,23 @@ test('faceLogin invokes the face-login function and validates its one-time token
     }
   });
 
-  const result = await record.faceLogin(descriptor);
+  const result = await record.faceLogin(descriptor, challengeId, challengeResponse);
 
   assert.equal(invocation.name, 'face-login');
+  assert.equal(invocation.options.body.action, 'verify');
+  assert.equal(invocation.options.body.challenge_id, challengeId);
   assert.deepEqual(Array.from(invocation.options.body.descriptor), descriptor);
+  assert.deepEqual(JSON.parse(JSON.stringify(invocation.options.body.challenge_response)), challengeResponse);
   assert.deepEqual(JSON.parse(JSON.stringify(result)), { tokenHash: 'a'.repeat(64) });
   assert.equal(timers.size, 0);
-  await assert.rejects(record.faceLogin([0.1]), /valid face scan/);
+  await assert.rejects(
+    record.faceLogin([0.1], challengeId, challengeResponse),
+    /valid face scan/
+  );
+  await assert.rejects(
+    record.faceLogin(descriptor),
+    /server-issued face challenge/
+  );
 });
 
 test('checkFaceRegistration checks the scanned descriptor through the protected user function', async () => {
@@ -1374,6 +1441,14 @@ test('checkFaceRegistration checks the scanned descriptor through the protected 
 
 test('faceLogin distinguishes an unrecognized face from an unreachable function', async () => {
   const descriptor = Array(128).fill(0);
+  const challengeId = '8a7fbe8e-ec7e-41f2-9fb5-b7d77fca347c';
+  const challengeResponse = {
+    baseline: { yaw: 0, face_ratio: 0.2 },
+    steps: [
+      { action: 'left', yaw: 0.14 },
+      { action: 'right', yaw: -0.14 }
+    ]
+  };
   const noMatchRecord = loadSupabaseRecord(() => ({}), {
     functions: {
       async invoke() {
@@ -1392,7 +1467,7 @@ test('faceLogin distinguishes an unrecognized face from an unreachable function'
     }
   }).record;
   await assert.rejects(
-    noMatchRecord.faceLogin(descriptor),
+    noMatchRecord.faceLogin(descriptor, challengeId, challengeResponse),
     /Face does not match the registered user/
   );
 
@@ -1414,7 +1489,7 @@ test('faceLogin distinguishes an unrecognized face from an unreachable function'
     }
   }).record;
   await assert.rejects(
-    partialMatchRecord.faceLogin(descriptor),
+    partialMatchRecord.faceLogin(descriptor, challengeId, challengeResponse),
     /Face partially matches\. Please retake the scan\./
   );
 
@@ -1433,7 +1508,7 @@ test('faceLogin distinguishes an unrecognized face from an unreachable function'
     }
   }).record;
   await assert.rejects(
-    unreachableRecord.faceLogin(descriptor),
+    unreachableRecord.faceLogin(descriptor, challengeId, challengeResponse),
     /confirm the face-login Edge Function is deployed with JWT verification disabled/
   );
 });

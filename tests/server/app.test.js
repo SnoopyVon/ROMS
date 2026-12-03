@@ -420,6 +420,45 @@ test('turnstile endpoint refuses verification when the secret is not configured'
   });
 });
 
+test('turnstile endpoint rate-limits requests before verifying tokens', async () => {
+  let verificationCalls = 0;
+  const app = createTestApp({
+    turnstileVerifier: async () => {
+      verificationCalls += 1;
+      return { verified: true };
+    },
+    reservationClientFactory: () => ({
+      async rpc() {
+        return { data: 'unused', error: null };
+      }
+    })
+  });
+
+  await withServer(app, async baseUrl => {
+    let response;
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      response = await fetch(`${baseUrl}/api/verify-turnstile`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ token: 'test-token' })
+      });
+      assert.equal(response.status, 200);
+    }
+
+    response = await fetch(`${baseUrl}/api/verify-turnstile`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: 'test-token' })
+    });
+    assert.equal(response.status, 429);
+    assert.deepEqual(await response.json(), {
+      error: 'Too many Turnstile verification requests. Please try again later.'
+    });
+  });
+
+  assert.equal(verificationCalls, 10);
+});
+
 test('realtime helper broadcasts only safe payload fields to authorized role rooms', () => {
   let emittedRoom;
   let emittedEvent;

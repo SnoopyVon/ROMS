@@ -35,7 +35,7 @@ test('face matching scores ID and live descriptors using verification thresholds
   assert.throws(() => faceMatching.compareDescriptors([0], [0]), /missing or invalid/);
 });
 
-test('face login uses only straight, left, and right instructions', () => {
+test('face login instructions preserve server-issued action order', () => {
   const straight = { label: 'straight', ratio: 0.2, yaw: 0 };
   const expectedSteps = ['straight', 'left', 'right', 'closer', 'farther'];
   const expectedInstructions = [
@@ -57,6 +57,12 @@ test('face login uses only straight, left, and right instructions', () => {
     'Look to the right.'
   ]);
   assert.notDeepEqual(faceMatching.LOGIN_LIVE_POSES, faceMatching.FACE_SCAN_STEPS);
+  assert.deepEqual(faceMatching.loginChallengeSteps(['left', 'right']).map(step => step.key), [
+    'left',
+    'right'
+  ]);
+  assert.throws(() => faceMatching.loginChallengeSteps(['left', 'left']), /challenge is invalid/);
+  assert.throws(() => faceMatching.loginChallengeSteps(['blink', 'right']), /challenge is invalid/);
   const firstChallenge = faceMatching.createLivePoseChallenge(faceMatching.LIVE_POSES, () => 0);
   const secondChallenge = faceMatching.createLivePoseChallenge(faceMatching.LIVE_POSES, () => 0.99);
   assert.equal(firstChallenge[0].key, 'straight');
@@ -64,10 +70,6 @@ test('face login uses only straight, left, and right instructions', () => {
   assert.deepEqual(firstChallenge.map(step => step.key).sort(), expectedSteps.slice().sort());
   assert.deepEqual(secondChallenge.map(step => step.key).sort(), expectedSteps.slice().sort());
   assert.notDeepEqual(firstChallenge.map(step => step.key), secondChallenge.map(step => step.key));
-  assert.deepEqual(
-    faceMatching.createLivePoseChallenge(faceMatching.LOGIN_LIVE_POSES, () => 0).map(step => step.key),
-    ['straight', 'left', 'right']
-  );
   assert.equal(faceMatching.LIVE_PERSON_VERIFICATION_MESSAGE, 'Live person verification required. Images, photos, and screen displays are not allowed.');
   assert.equal(faceMatching.MIN_LIVE_FACE_BRIGHTNESS, 38);
   assert.equal(faceMatching.liveLightingIssue({ average: 37.9, clippedRatio: 0 }), 'too_dark');

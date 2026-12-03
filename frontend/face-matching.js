@@ -31,6 +31,10 @@
     { key: 'left', text: 'Look to the left.' },
     { key: 'right', text: 'Look to the right.' }
   ];
+  const LOGIN_CHALLENGE_STEPS = Object.freeze({
+    left: { key: 'left', text: 'Turn your head to the left.' },
+    right: { key: 'right', text: 'Turn your head to the right.' }
+  });
   const CLOSER_FACTOR = 1.12;
   const FARTHER_FACTOR = 0.90;
   const MIN_LIVE_FACE_WIDTH = 0.14;
@@ -463,6 +467,18 @@
     return [straight, ...remaining];
   }
 
+  function loginChallengeSteps(actions) {
+    if (
+      !Array.isArray(actions)
+      || actions.length !== 2
+      || new Set(actions).size !== actions.length
+      || actions.some(action => !Object.prototype.hasOwnProperty.call(LOGIN_CHALLENGE_STEPS, action))
+    ) {
+      throw new Error('The server face challenge is invalid.');
+    }
+    return actions.map(action => LOGIN_CHALLENGE_STEPS[action]);
+  }
+
   function faceScanError(status, context = 'id') {
     if (context === 'id') {
       if (status === 'not_detected') return 'No face was detected in the uploaded ID. Please upload a valid ID image.';
@@ -477,12 +493,19 @@
     isCancelled = () => false,
     onStatus = () => {},
     onProgress = () => {},
-    poses = LIVE_POSES
+    poses = LIVE_POSES,
+    challengeActions
   } = {}) {
     let straightPose = null;
     let photo = null;
     const faceStabilizer = createLiveFaceStabilizer();
-    const challenge = createLivePoseChallenge(poses);
+    const challenge = Array.isArray(challengeActions)
+      ? [
+        { key: 'straight', text: 'Look straight at the camera.' },
+        ...loginChallengeSteps(challengeActions)
+      ]
+      : createLivePoseChallenge(poses);
+    const challengeEvidence = [];
     const captureFrame = () => new Promise((resolve, reject) => {
       const canvas = root.document.createElement('canvas');
       canvas.width = video.videoWidth;
@@ -508,6 +531,7 @@
       let steadyFrames = 0;
       let stepPassed = false;
       let stepStartedAt = null;
+      let poseSamples = [];
 
       while (!stepPassed) {
         if (isCancelled()) return null;
@@ -525,6 +549,7 @@
           onStatus(step.text);
         } else if (tracked.status !== 'detected') {
           steadyFrames = 0;
+          poseSamples = [];
           onStatus(liveFrameIssue(tracked.status) || step.text);
         } else {
           const currentInfo = tracked.info;
@@ -537,8 +562,21 @@
               stepPassed = true;
             }
           } else if (['left', 'right', 'closer', 'farther'].includes(step.key)) {
-            steadyFrames = poseMatches(step.key, currentInfo, straightPose) ? steadyFrames + 1 : 0;
+            if (poseMatches(step.key, currentInfo, straightPose)) {
+              steadyFrames += 1;
+              poseSamples.push(currentInfo);
+            } else {
+              steadyFrames = 0;
+              poseSamples = [];
+            }
             stepPassed = steadyFrames >= REQUIRED_STEADY_FRAMES;
+            if (stepPassed && challengeActions) {
+              const lastSamples = poseSamples.slice(-REQUIRED_STEADY_FRAMES);
+              const average = key => lastSamples.reduce((sum, sample) => sum + sample[key], 0) / lastSamples.length;
+              challengeEvidence.push(step.key === 'left' || step.key === 'right'
+                ? { action: step.key, yaw: average('yaw') }
+                : { action: step.key, face_ratio: average('ratio') });
+            }
           }
           if (!stepPassed) onStatus(step.text);
         }
@@ -561,7 +599,17 @@
     if (inspected.status !== 'detected' || !Array.isArray(inspected.descriptor)) {
       throw new Error(faceScanError(inspected.status, 'live'));
     }
-    return { descriptor: inspected.descriptor, photo, livenessPassed: true };
+    const result = { descriptor: inspected.descriptor, photo, livenessPassed: true };
+    if (challengeActions) {
+      result.challengeResponse = {
+        baseline: {
+            yaw: straightPose.yaw,
+            face_ratio: straightPose.ratio,
+        },
+        steps: challengeEvidence
+      };
+    }
+    return result;
   }
 
   async function inspectLiveFrame(video) {
@@ -731,6 +779,8 @@
     FACE_SCAN_STEPS,
     APPLICANT_LIVE_POSES,
     LOGIN_LIVE_POSES,
+    LOGIN_CHALLENGE_STEPS,
+    loginChallengeSteps,
     captureLiveFace,
     createLiveFaceStabilizer,
     distinctLiveFaces,

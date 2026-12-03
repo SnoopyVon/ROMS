@@ -179,6 +179,13 @@ function createApp({
     legacyHeaders: false,
     message: { error: 'Too many reservation requests. Please try again later.' }
   });
+  const turnstileVerificationLimiter = rateLimit({
+    windowMs: Number(process.env.TURNSTILE_VERIFY_RATE_WINDOW_MS || 15 * 60 * 1000),
+    limit: Number(process.env.TURNSTILE_VERIFY_RATE_LIMIT || 10),
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    message: { error: 'Too many Turnstile verification requests. Please try again later.' }
+  });
 
   app.post('/api/reservations', reservationLimiter, async (request, response) => {
     if (!isValidReservationPayload(request.body)) {
@@ -236,7 +243,7 @@ function createApp({
     return response.status(201).json({ reference });
   });
 
-  app.post('/api/verify-turnstile', async (request, response) => {
+  app.post('/api/verify-turnstile', turnstileVerificationLimiter, async (request, response) => {
     const result = await turnstileVerifier(request.body?.token, request.ip);
     if (!result.verified) {
       return response.status(result.status).json({ error: result.error });

@@ -580,7 +580,40 @@ function invokeUserManagementFunction(body, label) {
 }
 
 window.supabaseRecord = {
-  async faceLogin(descriptor) {
+  async createFaceLoginChallenge() {
+    const { data, error } = await withSaveTimeout(
+      signal => window.supabaseClient.functions.invoke('face-login', {
+        body: { action: 'challenge' },
+        signal
+      }),
+      'Face challenge',
+      USER_MANAGEMENT_TIMEOUT_MS
+    );
+    if (error?.name === 'FunctionsFetchError') {
+      throw new Error('Could not reach the face sign-in service. Use your password instead.');
+    }
+    if (error) await throwInvitationError(error, 'A face sign-in challenge could not be created.');
+    const allowedActions = new Set(['left', 'right']);
+    if (
+      !data
+      || typeof data.challenge_id !== 'string'
+      || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(data.challenge_id)
+      || !Array.isArray(data.actions)
+      || data.actions.length !== 2
+      || data.actions.some(action => !allowedActions.has(action))
+      || new Set(data.actions).size !== data.actions.length
+      || typeof data.expires_at !== 'string'
+      || !Number.isFinite(Date.parse(data.expires_at))
+    ) {
+      throw new Error('The face sign-in service returned an invalid challenge.');
+    }
+    return {
+      challengeId: data.challenge_id,
+      actions: [...data.actions],
+      expiresAt: data.expires_at
+    };
+  },
+  async faceLogin(descriptor, challengeId, challengeResponse) {
     if (
       !Array.isArray(descriptor)
       || descriptor.length !== 128
@@ -588,9 +621,23 @@ window.supabaseRecord = {
     ) {
       throw new TypeError('A valid face scan is required.');
     }
+    if (
+      typeof challengeId !== 'string'
+      || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(challengeId)
+      || !challengeResponse
+      || typeof challengeResponse !== 'object'
+      || !Array.isArray(challengeResponse.steps)
+    ) {
+      throw new TypeError('A valid server-issued face challenge is required.');
+    }
     const { data, error } = await withSaveTimeout(
       signal => window.supabaseClient.functions.invoke('face-login', {
-        body: { descriptor },
+        body: {
+          action: 'verify',
+          challenge_id: challengeId,
+          descriptor,
+          challenge_response: challengeResponse
+        },
         signal
       }),
       'Face sign-in',

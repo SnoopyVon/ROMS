@@ -5851,7 +5851,7 @@ function waitForApplicantCameraFrame(video, playPromise) {
   });
 }
 
-async function captureFaceLoginDescriptor(video, runId) {
+async function captureFaceLoginDescriptor(video, runId, challenge) {
   const faceMatching = window.CostTrackFaceMatching;
   if (!faceMatching?.captureLiveFace) {
     throw new Error('Face sign-in is unavailable. Use your password instead.');
@@ -5859,13 +5859,17 @@ async function captureFaceLoginDescriptor(video, runId) {
   const scan = await faceMatching.captureLiveFace(video, {
     isCancelled: () => runId !== faceLoginRunId,
     onStatus: setFaceLoginStatus,
-    poses: faceMatching.LOGIN_LIVE_POSES
+    challengeActions: challenge.actions
   });
   if (!scan) return null;
-  if (scan.livenessPassed !== true) {
+  if (
+    scan.livenessPassed !== true
+    || !scan.challengeResponse
+    || scan.challengeResponse.steps.length !== challenge.actions.length
+  ) {
     throw new Error(faceMatching.LIVE_PERSON_VERIFICATION_MESSAGE);
   }
-  return scan.descriptor || null;
+  return scan;
 }
 
 async function startFaceLoginScan() {
@@ -5896,6 +5900,8 @@ async function startFaceLoginScan() {
 
   let stream = null;
   try {
+    const challenge = await window.supabaseRecord.createFaceLoginChallenge();
+    if (runId !== faceLoginRunId) return;
     stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
       video: { facingMode: { ideal: 'user' } }
@@ -5912,14 +5918,18 @@ async function startFaceLoginScan() {
     if (guide) guide.hidden = false;
     if (placeholder) placeholder.hidden = true;
 
-    const descriptor = await captureFaceLoginDescriptor(video, runId);
-    if (!descriptor || runId !== faceLoginRunId) return;
+    const scan = await captureFaceLoginDescriptor(video, runId, challenge);
+    if (!scan || runId !== faceLoginRunId) return;
     releaseFaceLoginStream();
     if (startButton) startButton.hidden = true;
     if (placeholder) placeholder.hidden = true;
     setFaceLoginStatus('Wait while verification is being completed.');
 
-    const { tokenHash } = await window.supabaseRecord.faceLogin(descriptor);
+    const { tokenHash } = await window.supabaseRecord.faceLogin(
+      scan.descriptor,
+      challenge.challengeId,
+      scan.challengeResponse
+    );
     if (runId !== faceLoginRunId) return;
     const { data, error: authError } = await window.supabaseClient.auth.verifyOtp({
       token_hash: tokenHash,
@@ -5951,6 +5961,8 @@ async function startFaceLoginScan() {
     ];
     const message = scanError?.code === 'rate_limited'
       ? 'Too many face sign-in attempts. Wait a few minutes or use your password.'
+      : scanError?.code === 'challenge_invalid'
+        ? 'The face challenge expired or could not be verified. Start a new scan.'
       : scanError?.code === 'face_partial_match'
         ? 'Face partially matches. Please retake the scan.'
         : scanError?.code === 'face_not_recognized'
