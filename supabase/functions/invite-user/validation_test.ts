@@ -1,6 +1,7 @@
 import {
   InviteValidationError,
   isSupportedUserAction,
+  isUserManagementGatewayAuthorized,
   normalizeAndValidateEmail,
   parseAccountPassword,
   parseCreateAccountPayload,
@@ -68,6 +69,25 @@ Deno.test("account creation is supported and restricted to Administrators", () =
     isSupportedUserAction("unknown"),
     false,
     "unsupported actions must remain rejected",
+  );
+});
+
+Deno.test("administrative actions require the internal service-role gateway", () => {
+  const serviceRoleKey = "server-only-service-role-token";
+  assertEquals(
+    isUserManagementGatewayAuthorized("invite", "administrator-access-token", serviceRoleKey),
+    false,
+    "browser-supplied Administrator sessions must not invoke account mutation actions directly",
+  );
+  assertEquals(
+    isUserManagementGatewayAuthorized("remove_user", serviceRoleKey, serviceRoleKey),
+    true,
+    "the Express service-role gateway must be allowed to proxy account mutations",
+  );
+  assertEquals(
+    isUserManagementGatewayAuthorized("accept", "invitee-access-token", serviceRoleKey),
+    true,
+    "invitees must retain the direct invitation acceptance callback",
   );
 });
 

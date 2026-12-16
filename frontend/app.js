@@ -1030,8 +1030,7 @@ async function refreshRealtimeCollection(table, payload) {
       try {
         state.notificationResolvedKeys = await window.supabaseRecord.notificationResolvedKeys();
       } catch (error) {
-        console.warn('Resolved notification state is unavailable until the notification migration is applied.', error);
-        state.notificationResolvedKeys = [];
+        throw new Error(`Notification resolution state could not be loaded: ${error.message}`);
       }
     }
     if (state.view === 'notifications') render();
@@ -6815,7 +6814,7 @@ async function submitUserInvitation(form) {
         errorMessage += ' Uploaded evidence cleanup failed; an Administrator should review the private bucket.';
       }
     }
-    if (error?.code === 'pending_invitation_exists') {
+    if (String(error?.code || '').toLowerCase() === 'pending_invitation_exists') {
       state.userInviteHistory.loaded = false;
       try {
         await loadUserInvitations(true);
@@ -9324,32 +9323,24 @@ async function markTableAvailable(table, button) {
   const restoreButton = setButtonBusy(button, 'Saving…');
   if (!restoreButton) return;
   try {
-    if (state.role === 'Receptionist') {
-      const collections = ['restaurantTables'];
-      setSyncState('syncing');
-      rememberLocalChange('restaurantTables', table.id);
-      const outcome = await window.CostTrackLogic.saveThenRefresh(async () => {
-        await window.supabaseRecord.markTableAvailable(table.id);
-        const updated = { ...table, status: 'Available' };
-        upsertLocalRecord('restaurantTables', updated);
-        invalidateUnresolvedBookings();
-        setPostSaveSyncState();
-        render();
-        return updated;
-      }, () => refreshSavedCollections(collections), error => showSaveRefreshWarning(collections, error));
-      if (!outcome.saved) throw new Error('The table cleaning update did not complete.');
-    } else {
-      await save('restaurantTables', all('restaurantTables').map(item =>
-        item.id === table.id ? { ...item, status: 'Available' } : item
-      ));
-    }
+    const collections = ['restaurantTables'];
+    setSyncState('syncing');
+    rememberLocalChange('restaurantTables', table.id);
+    const outcome = await window.CostTrackLogic.saveThenRefresh(async () => {
+      await window.supabaseRecord.markTableAvailable(table.id);
+      const updated = { ...table, status: 'Available' };
+      upsertLocalRecord('restaurantTables', updated);
+      invalidateUnresolvedBookings();
+      setPostSaveSyncState();
+      render();
+      return updated;
+    }, () => refreshSavedCollections(collections), error => showSaveRefreshWarning(collections, error));
+    if (!outcome.saved) throw new Error('The table cleaning update did not complete.');
     toast(`${table.id} marked available.`);
   } catch (error) {
     console.error('Table cleaning status update failed.', error);
-    if (state.role === 'Receptionist') {
-      setSyncState(navigator.onLine ? 'error' : 'offline', error.message);
-      render();
-    }
+    setSyncState(navigator.onLine ? 'error' : 'offline', error.message);
+    render();
     toast(friendlyRpcError(error), 'error');
   } finally {
     restoreButton();
@@ -13152,8 +13143,10 @@ async function syncWithSupabase() {
     try {
       state.notificationResolvedKeys = await window.supabaseRecord.notificationResolvedKeys();
     } catch (error) {
-      console.warn('Resolved notification state is unavailable until the notification migration is applied.', error);
-      state.notificationResolvedKeys = [];
+      console.error('Resolved notification state could not be refreshed.', error);
+      setSyncState('reconnecting', error.message);
+      toast('Resolved notification state could not be refreshed.', 'error');
+      return;
     }
   } else {
     state.notificationResolvedKeys = [];
@@ -15186,6 +15179,7 @@ document.addEventListener('click', async event => {
         await Promise.all([
           loadProductionBoard(true),
           refetchCollection('productionLogs'),
+          refetchCollection('ingredients'),
           ...(state.productionHistoryOpen ? [loadProductionHistory(true)] : [])
         ]);
       } catch (refreshError) {

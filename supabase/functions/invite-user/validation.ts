@@ -43,6 +43,15 @@ export function requiresAdministratorForUserAction(action: unknown): boolean {
   return typeof action === "string" && ADMIN_USER_ACTIONS.has(action);
 }
 
+export function isUserManagementGatewayAuthorized(
+  action: unknown,
+  bearerToken: string,
+  serviceRoleKey: string,
+): boolean {
+  return !requiresAdministratorForUserAction(action) ||
+    bearerToken === serviceRoleKey;
+}
+
 export class InviteValidationError extends Error {}
 
 const EMAIL_PATTERN =

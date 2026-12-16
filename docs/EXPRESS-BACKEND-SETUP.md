@@ -1,6 +1,6 @@
 # ROMS Express API setup
 
-The Node.js/Express API currently handles public reservation creation. It calls the existing Supabase `public_create_reservation` RPC; PostgreSQL remains responsible for the authoritative reservation rules and write.
+The Node.js/Express API handles public reservation creation and authenticated reservation, table, inventory, production, waste, POS, cashier-shift, notification, and administrative writes. It verifies the signed-in staff member with Supabase Auth, then calls server-only RPC wrappers or the internal `invite-user` Edge Function using the server-side service-role key; PostgreSQL rechecks the staff role and remains responsible for transactional writes, triggers, and final integrity checks.
 
 ## Requirements
 
@@ -17,7 +17,7 @@ npm install
 Copy-Item .env.example .env
 ```
 
-Edit `.env` and set `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, and `TURNSTILE_SECRET_KEY`. The Node API uses the service-role key only for its server-side reservation RPC; never expose it to browser code or Git. The publishable key remains necessary for the realtime server. For local testing, use Cloudflare's matching Turnstile test sitekey and secret key.
+Edit `.env` and set `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, and `TURNSTILE_SECRET_KEY`. The Node API uses the service-role key for its reservation RPC and server-only inventory RPC wrappers. Never expose the service-role key to browser code or Git. The publishable key is used for staff authentication and the realtime server. For local testing, use Cloudflare's matching Turnstile test sitekey and secret key.
 
 Start the API:
 
@@ -69,6 +69,137 @@ The database function is executable only by `service_role`, preventing browser c
 
 The API binds to `127.0.0.1` by default for local development. Set `HOST=0.0.0.0` only when the hosting environment requires the process to bind to its container/network interface.
 
+## Validation and error foundation
+
+The backend now includes reusable, strict input validators and request middleware under `server/validators/` and `server/middleware/`. Import from `server/validators` and attach `validateRequest` to a future route; schemas can describe body, path-parameter, and query fields. Unknown fields are rejected by default, values are not coerced, and configurable business range rules can be composed with primitive type checks:
+
+```js
+const { createRangeRule, validateRequest } = require('./validators');
+
+router.post('/example', validateRequest({
+  body: {
+    openingCash: {
+      type: 'currency',
+      required: true,
+      rules: [createRangeRule({
+        name: 'Opening cash',
+        min: 0,
+        max: 50000,
+        message: 'Opening cash must be between 0 and 50,000.'
+      })]
+    }
+  }
+}), handler);
+```
+
+`server/errors/` provides `ApiError`, `ValidationError`, and the shared Express error handler. Error responses use `{ "success": false, "code": "...", "error": "..." }`; validation responses also include safe field issue metadata under `details.issues`. The legacy `error` string is retained for existing clients. The request-size limit remains 16 KB, and malformed JSON, oversized bodies, route errors, and rate limits now use this common shape.
+
+The validation foundation is reused by inventory, production, waste, POS, reservation, table, notification, and administrative routes. Reservation-deposit actions, reports, and unrelated operational modules remain outside their previous migration scopes.
+
+## Authenticated inventory endpoints
+
+Inventory calls require the current Supabase access token:
+
+```http
+Authorization: Bearer <Supabase access token>
+```
+
+The API verifies the token with Supabase Auth and requires an active `profiles` record. Each route enforces its allowed staff role, and server-only database wrappers recheck that role before writing. Migration 065 revokes authenticated execution of the legacy inventory write RPCs and direct inserts of inventory transactions and physical counts; apply it before deploying these routes.
+
+| Method and path | Roles | Purpose |
+| --- | --- | --- |
+| `POST /api/inventory/products` | Administrator | Validate and create a product using the server-only product RPC wrapper. |
+| `PATCH /api/inventory/products/:id` | Administrator | Validate and update product details with an `expectedUpdatedAt` concurrency guard. |
+| `POST /api/inventory/products/:id/lifecycle` | Administrator | Inspect, deactivate, reactivate, or delete an inactive product through the server-only lifecycle wrapper. |
+| `POST /api/inventory/receiving` | Administrator, Manager, Inventory Clerk | Validate a delivery invoice and call the server-only transactional receipt wrapper, which records stock transactions and batches. |
+| `POST /api/inventory/adjustments` | Administrator, Inventory Clerk | Record an actual stock count through an atomic, server-only database wrapper; the database trigger applies it to product stock. |
+| `GET /api/inventory/batches` | Administrator, Manager, Inventory Clerk, Chef / Kitchen Staff | Read inventory batches through the authenticated API. |
+
+Inventory requests reuse `validateRequest`, Stage 1 validators, precision/range business rules, and the standardized error handler. Quantities, costs, text lengths, IDs, dates, roles, duplicate delivery line IDs, and date relationships are validated before database writes. `INVENTORY_MAX_QUANTITY` and `INVENTORY_MAX_UNIT_COST` may lower the API limits but cannot exceed the server-only database wrapper ceilings. `INVENTORY_RATE_WINDOW_MS` and `INVENTORY_RATE_LIMIT` configure request throttling.
+
+Product saves intentionally exclude stock and cost from browser-supplied values. Stock is changed through receiving or stock counts; receipt creation remains transactional in PostgreSQL. The stock-count trigger changes aggregate product stock but does not reconcile existing batch quantities; reconcile that behavior before relying on physical counts in a FIFO/FEFO workflow. Batch reads and product catalog reads remain caller-scoped. Recipe management and reporting retain their existing paths; production and waste writes use the API below.
+
+## Authenticated production and waste endpoints
+
+Production and waste writes use the same staff authenticator, route-role middleware, request validators, shared error handler, and service-role gateway client as inventory.
+
+| Method and path | Roles | Purpose |
+| --- | --- | --- |
+| `POST /api/production/batches` | Administrator, Manager, Chef / Kitchen Staff | Start one to three batches for an active recipe; portions are whole numbers and limited by `PRODUCTION_MAX_PORTIONS` (default 10,000). |
+| `POST /api/production/batches/:batchId/complete` | Administrator, Manager, Chef / Kitchen Staff | Complete a cooking batch. PostgreSQL atomically consumes recipe ingredients, records production history, and marks the batch ready. |
+| `POST /api/waste/ingredients` | Administrator, Manager, Chef / Kitchen Staff | Record ingredient waste with an active ingredient and apply the database stock deduction. |
+| `POST /api/waste/prepared-food` | Administrator, Manager, Chef / Kitchen Staff | Record stock-neutral prepared-food waste with an optional ready production batch. |
+
+Waste quantities must be positive, no greater than `WASTE_MAX_QUANTITY` (default 1,000,000), and have no more than four decimal places. Waste reasons and text lengths follow the existing database workflows. The database wrapper locks and rechecks the active ingredient before stock deduction; prepared-food waste dates cannot be future dates in Manila time. `PRODUCTION_RATE_WINDOW_MS`, `PRODUCTION_RATE_LIMIT`, `WASTE_RATE_WINDOW_MS`, and `WASTE_RATE_LIMIT` configure endpoint request limits. `PRODUCTION_MAX_PORTIONS` and `WASTE_MAX_QUANTITY` can lower, but not exceed, their database ceilings.
+
+Migration 066 adds service-role-only wrappers, closes direct browser execution of the legacy production/waste write RPCs, and revokes direct table writes. Production batch/history and waste reads remain on the existing Supabase paths. Apply migration 065 first, then 066, and run both acceptance scripts before deploying these API/frontend changes. The stock movement and history behavior remains inside the existing database transactions and triggers.
+
+## Authenticated POS and cashier-shift endpoints
+
+POS write routes use the same staff authenticator, Stage 1 validators, role middleware, shared error handling, and service-role gateway as inventory, production, and waste:
+
+| Method and path | Roles | Purpose |
+| --- | --- | --- |
+| `POST /api/pos/shifts` | Administrator, Manager, Receptionist | Open a shift with validated opening cash and notes. |
+| `POST /api/pos/shifts/:shiftId/close` | Administrator, Manager, Receptionist | Reconcile a shift; the database blocks closing while bills or approvals remain. |
+| `POST /api/pos/shifts/:shiftId/cash-movements` | Administrator, Manager, Receptionist | Record idempotent paid-in/paid-out drawer adjustments. |
+| `POST /api/pos/bills` | Administrator, Manager, Receptionist | Create or update an open bill with validated guest counts and extras. |
+| `POST /api/pos/bills/:billId/close` | Administrator, Manager, Receptionist | Record cash payment and close the bill transactionally. |
+| `POST /api/pos/bills/:billId/void-requests` | Administrator, Manager, Receptionist | Request a void, retaining Manager/Administrator approval rules. |
+| `POST /api/pos/approvals/:approvalId/decision` | Administrator, Manager | Approve or reject a POS request; approvers cannot decide their own request. |
+| `POST /api/pos/walk-ins` | Administrator, Manager, Receptionist | Run the existing atomic Walk-in seating and bill workflow. |
+
+Amounts must be non-negative currency with at most two decimal places. `POS_MAX_CURRENCY_AMOUNT` configures the API ceiling and cannot exceed PostgreSQL `numeric(12,2)`; its default is `9999999999.99`. `POS_RATE_WINDOW_MS` and `POS_RATE_LIMIT` configure throttling. POS totals, catalog prices, cash change, shift ownership/state, duplicate shift checks, idempotency, and deposit application remain database-controlled. The browser continues to read POS data from Supabase; only the listed write operations move behind Express. Reservation-deposit recording and decisions remain in their existing RPC workflows; stale-booking resolution is moved to the authenticated reservation API in migration 068.
+
+Migration 067 adds service-role-only POS wrappers, revokes browser execution of the migrated shift/bill/payment/approval RPCs, and revokes direct writes to POS financial tables while retaining existing read access. Apply migrations 065, 066, then [`067_pos_api_gateway.sql`](../supabase/067_pos_api_gateway.sql); run each corresponding acceptance script, including [`067_pos_api_gateway_acceptance.sql`](../supabase/067_pos_api_gateway_acceptance.sql), before deploying the matching Express/frontend changes. The Walk-in wrapper preserves its existing database transaction, including intrinsic reservation/table side effects. Reservation and table management are subsequently routed through Express by migration 068.
+
+## Authenticated reservation and table endpoints
+
+Reservation and table writes require the current Supabase access token and active staff profile. Reservation actions are available to Administrators, Managers, and Receptionists; table layout changes/deletion are Manager/Administrator-only, while cleaning is available to those roles plus Receptionists. Database wrapper authorization repeats the role checks. The browser retains read access to reservations and tables but has no direct table DML after migration 068.
+
+| Method and path | Roles | Purpose |
+| --- | --- | --- |
+| `POST /api/staff/reservations` | Administrator, Manager, Receptionist | Create a reservation or Walk-in with guest, contact, date/time, package, and optional table validation. |
+| `PATCH /api/staff/reservations/:id` | Administrator, Manager, Receptionist | Update, approve, cancel, seat, complete, or assign a reservation subject to transition and concurrency checks. |
+| `DELETE /api/staff/reservations/:id` | Administrator, Manager | Delete a reservation with an `expected_updated_at` concurrency guard. |
+| `POST /api/staff/reservations/:id/resolve-stale-booking` | Administrator, Manager | Resolve an eligible stale booking via the existing atomic workflow. |
+| `POST /api/tables` | Administrator, Manager | Create a table with bounded capacity and layout coordinates. |
+| `PATCH /api/tables/:id` | Administrator, Manager | Update table setup; capacity reductions are checked against active assigned parties. |
+| `DELETE /api/tables/:id` | Administrator, Manager | Delete a table with an `expected_updated_at` guard. |
+| `POST /api/tables/:id/clean` | Administrator, Manager, Receptionist | Mark a table clean. |
+
+`RESERVATION_MAX_GUESTS` and `TABLE_MAX_CAPACITY` configure the API limits (both default to 1,000, matching database ceilings). `RESERVATION_API_RATE_WINDOW_MS` and `RESERVATION_API_RATE_LIMIT` configure the authenticated reservation/table request limiter. The API validates ISO dates, 24-hour times, configured service hours, guest totals, contact formats, status transitions, capacity, and two-hour table overlaps. PostgreSQL remains the race-safe authority for lifecycle, capacity, overlap, duplicate contacts, and table deletion rules. Public reservation submission remains at `POST /api/reservations` and still requires Cloudflare Turnstile before invoking `public_create_reservation`.
+
+Apply [`068_reservation_table_api_gateway.sql`](../supabase/068_reservation_table_api_gateway.sql) after migrations 065–067 and the required reservation/table workflow migrations, including 062, 033, and phases 12–16 as appropriate to the database. Run [`068_reservation_table_api_gateway_acceptance.sql`](../supabase/068_reservation_table_api_gateway_acceptance.sql) as the database owner. It verifies server-only wrapper permissions, browser DML/RPC revocation, retained reads, Turnstile service-role access, and required race-safe triggers. Deploy the matching API/frontend only after acceptance succeeds. Reservation-deposit recording and deposit decisions remain outside this stage and are still handled by their existing database RPCs.
+
+## Authenticated notification and administrative endpoints
+
+These routes reuse the existing active-staff authenticator, role middleware, request validator, standardized errors, and service-role gateway:
+
+| Method and path | Roles | Purpose |
+| --- | --- | --- |
+| `GET /api/notifications/read-state` | All active staff roles | Read role-scoped notification state. |
+| `GET /api/notifications/resolved-state` | Administrator, Manager | Read resolved notification state. |
+| `POST /api/notifications/read` | All active staff roles | Mark existing role-visible notification keys read. |
+| `POST /api/notifications/unread` | All active staff roles | Mark existing role-visible notification keys unread. |
+| `POST /api/notifications/resolve` | Administrator, Manager | Resolve existing notifications after database existence/visibility checks. |
+| `POST /api/notifications/pos-refresh` | Administrator, Manager | Refresh POS notification records through the existing database automation. |
+| `POST /api/admin/user-management` | Administrator | Proxy invitation, face-check, account creation/status/removal actions through the internal `invite-user` Edge Function. |
+| `PATCH /api/admin/users/:id/role` | Administrator | Change a staff role through the audited, server-only PostgreSQL gateway. |
+| `PATCH /api/admin/pos-settings/:key` | Administrator | Update allowlisted POS/business-event settings with server-side range validation. |
+| `POST /api/admin/verification-evidence/:folderId/:kind` | Administrator | Upload one JPG/PNG item to the private verification bucket. |
+| `DELETE /api/admin/verification-evidence` | Administrator | Remove up to two evidence objects from the caller's own evidence folder. |
+
+Notification keys are limited to 1–500 values of at most 300 safe characters. PostgreSQL rechecks that each key exists and is visible to the current role before changing its state; unknown or stale notifications are rejected. POS notifications and resolution state remain Manager/Administrator-only.
+
+Administrative actions validate action-specific scalar and nested verification fields before forwarding. The Express service-role client invokes `invite-user` and supplies the original user access token in `x-actor-access-token`; the Edge Function accepts administrative actions only when the Authorization bearer is the service-role key and independently confirms that the actor is an active Administrator. The `accept` invitation callback remains direct for invitees. Face login is a separate pre-authentication workflow.
+
+POS and business-event settings use an explicit key allowlist, Administrator authorization, numeric/enumeration rules, and the server-only `costtrack_api_update_pos_setting` wrapper. Migration 069 removes authenticated INSERT/UPDATE/DELETE privileges on `pos_settings`; existing database triggers still guard business-event threshold ranges and block pricing changes while open bills exist.
+
+Verification evidence uploads use raw request bodies and are limited to 5 MiB per JPG/PNG file. Express checks the content type, image signature, active Administrator, actor-owned folder, and generated path. Storage reads remain on the existing Administrator-scoped Supabase path; migration 069 adds restrictive Storage policies that deny authenticated browser insert/update/delete while the service-role API can continue writing and cleaning up files.
+
+Apply [`069_notification_admin_api_gateway.sql`](../supabase/069_notification_admin_api_gateway.sql) after migrations 065–068 and the notification, POS settings, user-management, verification-record, and Storage prerequisites (including 025, 032, 041, 053, 059, 060, and 061). Run [`069_notification_admin_api_gateway_acceptance.sql`](../supabase/069_notification_admin_api_gateway_acceptance.sql) as the database owner. It checks legacy RPC revocations, service-role-only wrapper grants, direct POS settings write revocation, and restrictive verification-evidence Storage policies. Deploy the updated Express API, browser adapters, and `invite-user` Edge Function only after the acceptance succeeds. Configure `ADMIN_RATE_WINDOW_MS` / `ADMIN_RATE_LIMIT` (defaults 15 minutes / 30 requests) and `NOTIFICATION_RATE_WINDOW_MS` / `NOTIFICATION_RATE_LIMIT` (defaults 15 minutes / 240 requests).
+
 ## Verify
 
 Run the Node.js test suite configured in `package.json`:
@@ -77,4 +208,4 @@ Run the Node.js test suite configured in `package.json`:
 npm test
 ```
 
-The API tests use a mocked Supabase client, so they do not create real reservations. For an end-to-end demonstration, use a development Supabase project, start the API and public page, submit a test reservation, and confirm the returned reference appears in ROMS. Do not use a production customer booking as a test.
+The API tests use mocked Supabase clients, so they do not create real operational writes. For an end-to-end demonstration, use a development Supabase project, apply migrations 065–069 and their acceptance scripts, start the API and frontend, then test with non-production data.

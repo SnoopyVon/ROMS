@@ -8,7 +8,7 @@
   "scripts": {
     "start": "node server/index.js",
     "dev": "node --watch server/index.js",
-    "test": "node --test tests/app-error.test.js tests/business-logic.test.js tests/supabase-config.test.js tests/realtime-client.test.js tests/server/app.test.js tests/server/realtime.test.js",
+    "test": "node --test tests/app-error.test.js tests/business-logic.test.js tests/supabase-config.test.js tests/realtime-client.test.js tests/server/app.test.js tests/server/inventory-api.test.js tests/server/production-waste-api.test.js tests/server/pos-api.test.js tests/server/reservation-table-api.test.js tests/server/notification-admin-api.test.js tests/server/realtime.test.js tests/server/validation.test.js",
     "check:theme-contrast": "node scripts/theme-contrast-check.js"
   },
   "dependencies": {

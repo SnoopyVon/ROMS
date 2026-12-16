@@ -69,6 +69,8 @@ const realtimeEventForCollection = Object.freeze({
   billPayments: 'pos-updated',
   shifts: 'pos-updated',
   cashMovements: 'pos-updated',
+  reservations: 'pos-updated',
+  restaurantTables: 'pos-updated',
   reservationDeposits: 'pos-updated',
   billApprovals: 'pos-updated'
 });
@@ -100,6 +102,89 @@ function dateValue(value) {
   const parsed = new Date(str);
   if (Number.isNaN(parsed.getTime())) return null;
   return `${parsed.getFullYear()}-${String(parsed.getMonth() + 1).padStart(2, '0')}-${String(parsed.getDate()).padStart(2, '0')}`;
+}
+
+function timeValue(value) {
+  const input = String(value || '').trim();
+  const twelveHour = /^([1-9]|1[0-2]):([0-5]\d)\s*(AM|PM)$/i.exec(input);
+  if (twelveHour) {
+    let hours = Number(twelveHour[1]) % 12;
+    if (twelveHour[3].toUpperCase() === 'PM') hours += 12;
+    return `${String(hours).padStart(2, '0')}:${twelveHour[2]}`;
+  }
+  return /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(input) ? input : null;
+}
+
+async function requestBackendApi(path, {
+  method = 'GET',
+  body,
+  rawBody,
+  contentType = 'application/json',
+  timeoutLabel = 'Backend request'
+} = {}) {
+  const apiBaseUrl = String(window.ROMS_API_BASE_URL || '').replace(/\/+$/, '');
+  if (!apiBaseUrl) throw new Error('The ROMS backend API is not configured.');
+
+  const { data: sessionData, error: sessionError } = await window.supabaseClient.auth.getSession();
+  throwIfError(sessionError);
+  const token = sessionData?.session?.access_token;
+  if (typeof token !== 'string' || !token.trim()) {
+    throw new Error('Sign in again before using this operation.');
+  }
+
+  const controller = new AbortController();
+  let timedOut = false;
+  let timeoutId;
+  try {
+    const request = fetch(`${apiBaseUrl}${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': contentType
+      },
+      ...(rawBody !== undefined
+        ? { body: rawBody }
+        : body === undefined ? {} : { body: JSON.stringify(body) }),
+      signal: controller.signal
+    });
+    const timeout = new Promise((resolve, reject) => {
+      timeoutId = window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+        reject(new Error(`${timeoutLabel} timed out after 15 seconds.`));
+      }, POS_BILL_SAVE_TIMEOUT_MS);
+    });
+    const response = await Promise.race([request, timeout]);
+    let result;
+    try {
+      result = await response.json();
+    } catch {
+      throw new Error('The backend API returned an invalid response.');
+    }
+    if (!response.ok) {
+      const error = new Error(typeof result?.error === 'string'
+        ? result.error
+        : typeof result?.message === 'string'
+          ? result.message
+        : 'The backend request could not be completed.');
+      if (typeof result?.code === 'string') error.code = result.code;
+      throw error;
+    }
+    return result;
+  } catch (error) {
+    if (timedOut) {
+      throw new Error(`${timeoutLabel} timed out after 15 seconds. Retry the operation.`);
+    }
+    if (error?.name === 'AbortError') {
+      throw new Error('The backend request was cancelled.');
+    }
+    if (error instanceof TypeError) {
+      throw new Error('Could not reach the ROMS backend. Start the API and try again.');
+    }
+    throw error;
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
 }
 
 function mapDatabaseRecord(collection, row) {
@@ -229,7 +314,7 @@ function mapDatabaseRecord(collection, row) {
     return {
       id: row.id, seats: row.seats, tableType: row.table_type || 'Unassigned',
       area: row.area || 'Unassigned', status: row.status,
-      x: Number(row.x), y: Number(row.y), guest: row.guest
+      x: Number(row.x), y: Number(row.y), guest: row.guest, updatedAt: row.updated_at || null
     };
   }
   if (collection === 'buffetRates') {
@@ -426,7 +511,7 @@ function mapApplicationRecord(collection, record) {
   if (collection === 'reservations') return {
     id: record.id, name: record.name, email: record.email || '', phone: record.phone || '',
     created_at: record.createdAt || new Date().toISOString(),
-    reservation_date: dateValue(record.date), reservation_time: record.time, guests: Number(record.guests || 0),
+    reservation_date: dateValue(record.date), reservation_time: timeValue(record.time), guests: Number(record.guests || 0),
     adults: record.adults === undefined ? Number(record.guests || 0) : Number(record.adults),
     senior_pwd_count: Number(record.seniorPwdCount || 0), children: Number(record.children || 0),
     source: record.source || null,
@@ -572,11 +657,11 @@ function abortableRequest(request, signal) {
 }
 
 function invokeUserManagementFunction(body, label) {
-  return withSaveTimeout(
-    signal => window.supabaseClient.functions.invoke('invite-user', { body, signal }),
-    label,
-    USER_MANAGEMENT_TIMEOUT_MS
-  );
+  return requestBackendApi('/api/admin/user-management', {
+    method: 'POST',
+    body,
+    timeoutLabel: label
+  });
 }
 
 window.supabaseRecord = {
@@ -660,11 +745,10 @@ window.supabaseRecord = {
     ) {
       throw new TypeError('A valid face scan is required.');
     }
-    const { data, error } = await invokeUserManagementFunction({
+    const data = await invokeUserManagementFunction({
       action: 'check_face',
       descriptor
     }, 'Face registration check');
-    if (error) await throwInvitationError(error, 'Face registration check failed.');
     if (!data || data.registered !== false) {
       throw new Error('The face registration service returned an invalid response.');
     }
@@ -687,11 +771,10 @@ window.supabaseRecord = {
       role
     };
     if (verificationRecord !== null) body.verification_record = verificationRecord;
-    const { data, error } = await invokeUserManagementFunction(
+    const data = await invokeUserManagementFunction(
       body,
       'Invitation request'
     );
-    if (error) await throwInvitationError(error);
     if (
       !data
       || typeof data.invitation_id !== 'string'
@@ -718,7 +801,7 @@ window.supabaseRecord = {
     if (!verificationRecord || typeof verificationRecord !== 'object') {
       throw new TypeError('Successful ID and face verification is required.');
     }
-    const { data, error } = await invokeUserManagementFunction({
+    const data = await invokeUserManagementFunction({
       action: 'create_account',
       email: email.trim().toLowerCase(),
       full_name: fullName.trim(),
@@ -726,7 +809,6 @@ window.supabaseRecord = {
       password,
       verification_record: verificationRecord
     }, 'Account creation');
-    if (error) await throwInvitationError(error);
     if (
       !data
       || typeof data.profile_id !== 'string'
@@ -756,46 +838,39 @@ window.supabaseRecord = {
       throw new Error('A secure Administrator session is required to upload verification evidence.');
     }
 
-    const idExtension = idImage.type === 'image/png' ? 'png' : 'jpg';
-    const paths = [
-      `${actorId}/${folderId}/id.${idExtension}`,
-      `${actorId}/${folderId}/selfie.jpg`
-    ];
+    const paths = [];
     const files = [idImage, selfie];
-    const storage = window.supabaseClient.storage.from('verification-evidence');
     const uploaded = [];
     try {
       for (let index = 0; index < files.length; index += 1) {
-        const { error } = await withSaveTimeout(
-          signal => abortableRequest(
-            storage.upload(paths[index], files[index], {
-              cacheControl: '3600',
-              contentType: files[index].type,
-              upsert: false
-            }),
-            signal
-          ),
-          'Verification image upload',
-          USER_MANAGEMENT_TIMEOUT_MS
+        const kind = index === 0 ? 'id' : 'selfie';
+        const result = await requestBackendApi(
+          `/api/admin/verification-evidence/${folderId}/${kind}`,
+          {
+            method: 'POST',
+            rawBody: files[index],
+            contentType: files[index].type,
+            timeoutLabel: 'Verification image upload'
+          }
         );
-        if (error) throw error;
-        uploaded.push(paths[index]);
+        if (typeof result?.path !== 'string'
+          || !result.path.startsWith(`${actorId}/${folderId}/`)) {
+          throw new Error('The backend returned an invalid verification evidence path.');
+        }
+        paths.push(result.path);
+        uploaded.push(result.path);
       }
     } catch (error) {
       if (uploaded.length) {
-        const { error: cleanupError } = await withSaveTimeout(
-          signal => abortableRequest(storage.remove(uploaded), signal),
-          'Verification image cleanup',
-          USER_MANAGEMENT_TIMEOUT_MS
-        );
-        if (cleanupError) {
+        try {
+          await this.removeVerificationEvidence(uploaded);
+        } catch (cleanupError) {
           console.error('A partial verification image upload could not be removed.', cleanupError);
           throw new Error('A verification image upload failed and partial evidence cleanup needs Administrator review.');
         }
       }
       throw new Error(`Verification images could not be uploaded securely: ${error.message || 'storage request failed'}`);
     }
-
     return {
       id_image_path: paths[0],
       selfie_path: paths[1]
@@ -813,15 +888,14 @@ window.supabaseRecord = {
     )) {
       throw new TypeError('Only this Administrator’s verification evidence can be removed.');
     }
-    const { error } = await withSaveTimeout(
-      signal => abortableRequest(
-        window.supabaseClient.storage.from('verification-evidence').remove(paths),
-        signal
-      ),
-      'Verification image cleanup',
-      USER_MANAGEMENT_TIMEOUT_MS
-    );
-    throwIfError(error);
+    const result = await requestBackendApi('/api/admin/verification-evidence', {
+      method: 'DELETE',
+      body: { paths },
+      timeoutLabel: 'Verification image cleanup'
+    });
+    if (!result || result.removedCount !== paths.length) {
+      throw new Error('The backend returned an invalid verification cleanup result.');
+    }
   },
   async setUserAccountStatus(userId, accountStatus, reason = '') {
     if (typeof userId !== 'string' || !userId.trim()) {
@@ -837,11 +911,10 @@ window.supabaseRecord = {
       throw new TypeError('A reason is required to deactivate a user.');
     }
     const action = accountStatus === 'Deactivated' ? 'deactivate' : 'reactivate';
-    const { data, error } = await invokeUserManagementFunction(
+    const data = await invokeUserManagementFunction(
       { action, user_id: userId, reason: reason.trim() },
       'Account status update'
     );
-    if (error) await throwInvitationError(error);
     if (!data || data.status !== accountStatus) {
       throw new Error('The account management service returned an invalid response.');
     }
@@ -851,11 +924,10 @@ window.supabaseRecord = {
     if (typeof userId !== 'string' || !userId.trim()) {
       throw new TypeError('A user account is required.');
     }
-    const { data, error } = await invokeUserManagementFunction(
+    const data = await invokeUserManagementFunction(
       { action: 'remove_user', user_id: userId },
       'Account removal'
     );
-    if (error) await throwInvitationError(error);
     if (!data || data.user_id !== userId || data.status !== 'Removed' || data.auth_removed !== true) {
       throw new Error('The account management service returned an invalid removal response.');
     }
@@ -865,11 +937,10 @@ window.supabaseRecord = {
     if (typeof invitationId !== 'string' || !invitationId.trim()) {
       throw new TypeError('An invitation is required.');
     }
-    const { data, error } = await invokeUserManagementFunction(
+    const data = await invokeUserManagementFunction(
       { action: 'resend', invitation_id: invitationId },
       'Invitation resend'
     );
-    if (error) await throwInvitationError(error);
     if (
       !data
       || data.invitation_id !== invitationId
@@ -884,11 +955,10 @@ window.supabaseRecord = {
     if (typeof invitationId !== 'string' || !invitationId.trim()) {
       throw new TypeError('An invitation is required.');
     }
-    const { data, error } = await invokeUserManagementFunction(
+    const data = await invokeUserManagementFunction(
       { action: 'cancel', invitation_id: invitationId },
       'Invitation cancellation'
     );
-    if (error) await throwInvitationError(error);
     if (
       !data
       || data.status !== 'Cancelled'
@@ -994,26 +1064,23 @@ window.supabaseRecord = {
     return data;
   },
   async updateUserRole(userId, role, reason = '') {
+    if (typeof userId !== 'string' || !userId.trim()) {
+      throw new TypeError('A user account is required.');
+    }
     if (typeof reason !== 'string' || reason.length > 500) {
       throw new TypeError('The role-change reason must be 500 characters or fewer.');
     }
     if (!reason.trim()) {
       throw new TypeError('A reason is required to change a user role.');
     }
-    const { data, error } = await withSaveTimeout(
-      signal => abortableRequest(window.supabaseClient.rpc('costtrack_update_profile_role', {
-        p_user_id: userId,
-        p_new_role: role,
-        p_reason: reason
-      }), signal),
-      'Role update',
-      USER_MANAGEMENT_TIMEOUT_MS
+    const result = await requestBackendApi(
+      `/api/admin/users/${encodeURIComponent(userId)}/role`,
+      { method: 'PATCH', body: { role, reason } }
     );
-    throwIfError(error);
-    if (typeof data !== 'boolean') {
-      throw new Error('The database returned an invalid role update result.');
+    if (typeof result?.changed !== 'boolean') {
+      throw new Error('The backend returned an invalid role update result.');
     }
-    return data;
+    return result.changed;
   },
   async wasteServerTime() {
     const { data, error } = await withSaveTimeout(
@@ -1045,15 +1112,10 @@ window.supabaseRecord = {
     return loadActiveProductCategories();
   },
   async productLifecycle(action, productId, reason = '') {
-    const { data, error } = await withSaveTimeout(
-      signal => abortableRequest(window.supabaseClient.rpc('costtrack_product_lifecycle', {
-        action_value: action,
-        product_id_value: productId,
-        reason_value: reason || null
-      }), signal),
-      'Product lifecycle action'
+    const { result: data } = await requestBackendApi(
+      `/api/inventory/products/${encodeURIComponent(productId)}/lifecycle`,
+      { method: 'POST', body: { action, reason: reason || '' } }
     );
-    throwIfError(error);
     if (!data || typeof data !== 'object') {
       throw new Error('The database returned an invalid product lifecycle result.');
     }
@@ -1072,103 +1134,80 @@ window.supabaseRecord = {
     }
     if (data.action === 'delete') recordVersions.delete(`ingredients:${productId}`);
     else if (data.updated_at) rememberVersion('ingredients', productId, data.updated_at);
+    if (action !== 'inspect') {
+      publishCollectionChange('ingredients', action === 'delete' ? 'deleted' : 'updated', productId);
+    }
     return data;
   },
   async notificationReadKeys() {
-    const { data, error } = await withSaveTimeout(
-      signal => abortableRequest(
-        window.supabaseClient.rpc('costtrack_notification_read_keys'),
-        signal
-      ),
-      'Notification state request'
-    );
-    throwIfError(error);
-    if (!Array.isArray(data) || data.some(key => typeof key !== 'string')) {
-      throw new Error('The database returned invalid notification read state.');
+    const result = await requestBackendApi('/api/notifications/read-state');
+    if (!Array.isArray(result?.keys) || result.keys.some(key => typeof key !== 'string')) {
+      throw new Error('The backend returned invalid notification read state.');
     }
-    return data;
+    return result.keys;
   },
   async notificationResolvedKeys() {
-    const { data, error } = await withSaveTimeout(
-      signal => abortableRequest(
-        window.supabaseClient.rpc('costtrack_notification_resolved_keys'),
-        signal
-      ),
-      'Resolved notification state request'
-    );
-    throwIfError(error);
-    if (!Array.isArray(data)) {
-      throw new Error('The database returned invalid resolved notification state.');
+    const result = await requestBackendApi('/api/notifications/resolved-state');
+    if (!Array.isArray(result?.keys)) {
+      throw new Error('The backend returned invalid resolved notification state.');
     }
-    return data;
+    return result.keys;
   },
   async markNotificationsUnread(notificationKeys) {
     if (!Array.isArray(notificationKeys) || notificationKeys.some(key => typeof key !== 'string')) {
       throw new TypeError('Notification keys must be an array of strings.');
     }
     if (!notificationKeys.length) return 0;
-    const { data, error } = await withSaveTimeout(
-      signal => abortableRequest(window.supabaseClient.rpc('costtrack_mark_notifications_unread', {
-        p_notification_keys: notificationKeys
-      }), signal),
-      'Mark notifications unread'
-    );
-    throwIfError(error);
-    if (!Number.isInteger(data) || data < 0) {
-      throw new Error('The database returned an invalid unread update count.');
+    const result = await requestBackendApi('/api/notifications/unread', {
+      method: 'POST',
+      body: { notification_keys: notificationKeys }
+    });
+    if (!Number.isInteger(result?.updatedCount) || result.updatedCount < 0) {
+      throw new Error('The backend returned an invalid unread update count.');
     }
-    return data;
+    return result.updatedCount;
   },
   async resolveNotifications(notificationKeys) {
     if (!Array.isArray(notificationKeys) || notificationKeys.some(key => typeof key !== 'string')) {
       throw new TypeError('Notification keys must be an array of strings.');
     }
     if (!notificationKeys.length) return 0;
-    const { data, error } = await withSaveTimeout(
-      signal => abortableRequest(window.supabaseClient.rpc('costtrack_resolve_notifications', {
-        p_notification_keys: notificationKeys
-      }), signal),
-      'Resolve notifications'
-    );
-    throwIfError(error);
-    if (!Number.isInteger(data) || data < 0) {
-      throw new Error('The database returned an invalid resolution count.');
+    const result = await requestBackendApi('/api/notifications/resolve', {
+      method: 'POST',
+      body: { notification_keys: notificationKeys }
+    });
+    if (!Number.isInteger(result?.updatedCount) || result.updatedCount < 0) {
+      throw new Error('The backend returned an invalid resolution count.');
     }
-    return data;
+    return result.updatedCount;
   },
   async markNotificationsRead(notificationKeys) {
     if (!Array.isArray(notificationKeys) || notificationKeys.some(key => typeof key !== 'string')) {
       throw new TypeError('Notification keys must be an array of strings.');
     }
     if (!notificationKeys.length) return 0;
-    const { data, error } = await withSaveTimeout(
-      signal => abortableRequest(window.supabaseClient.rpc('costtrack_mark_notifications_read', {
-        p_notification_keys: notificationKeys
-      }), signal),
-      'Mark notifications read'
-    );
-    throwIfError(error);
-    if (!Number.isInteger(data) || data < 0) {
-      throw new Error('The database returned an invalid notification update count.');
+    const result = await requestBackendApi('/api/notifications/read', {
+      method: 'POST',
+      body: { notification_keys: notificationKeys }
+    });
+    if (!Number.isInteger(result?.updatedCount) || result.updatedCount < 0) {
+      throw new Error('The backend returned an invalid notification update count.');
     }
-    return data;
+    return result.updatedCount;
   },
   async markTableAvailable(tableId) {
     if (typeof tableId !== 'string' || !tableId.trim()) {
       throw new TypeError('A table is required.');
     }
-    const { data, error } = await withSaveTimeout(
-      signal => abortableRequest(
-        window.supabaseClient.rpc('costtrack_mark_table_clean', { p_table_id: tableId }),
-        signal
-      ),
-      'Mark table available'
-    );
-    throwIfError(error);
-    if (data !== true) {
-      throw new Error('The database returned an invalid table-cleaning result.');
+    const data = await requestBackendApi(`/api/tables/${encodeURIComponent(tableId)}/clean`, {
+      method: 'POST',
+      body: {}
+    });
+    if (data?.cleaned !== true) {
+      throw new Error('The backend API returned an invalid table-cleaning result.');
     }
-    return data;
+    publishRealtimeChange('pos-updated', 'changed', tableId);
+    return true;
   },
   async load(collection) {
     const table = tableForCollection[collection];
@@ -1200,6 +1239,10 @@ window.supabaseRecord = {
       const { data, error } = await client.rpc('costtrack_load_products');
       throwIfError(error);
       return (data || []).map(row => mapDatabaseRecord(collection, row));
+    } else if (collection === 'inventoryBatches') {
+      const { batches } = await requestBackendApi('/api/inventory/batches');
+      if (!Array.isArray(batches)) throw new Error('The inventory API returned an invalid batch list.');
+      return batches.map(row => mapDatabaseRecord(collection, row));
     } else if (collection === 'recipes') {
       const { data, error } = await client.rpc('costtrack_load_recipes');
       throwIfError(error);
@@ -1266,29 +1309,68 @@ window.supabaseRecord = {
   },
   async upsert(collection, record, expectedVersion) {
     if (collection === 'users') throw new Error('User accounts must be provisioned through Supabase Auth.');
+    if (['inventoryTransactions', 'inventoryBatches', 'physicalCounts'].includes(collection)) {
+      throw new Error('Inventory movements, batches, and counts must use the inventory API.');
+    }
+    if (collection === 'productionLogs') {
+      throw new Error('Production history is recorded when a batch completes through the production API.');
+    }
     const table = tableForCollection[collection];
     if (!table) throw new Error(`Unknown data collection: ${collection}`);
     const row = mapApplicationRecord(collection, record);
-    if (collection === 'wasteLogs') {
-      const { data, error } = await withSaveTimeout(
-        signal => abortableRequest(window.supabaseClient.rpc('costtrack_log_waste', { payload: row }), signal),
-        'Waste save'
+    if (collection === 'posSettings') {
+      const { setting } = await requestBackendApi(
+        `/api/admin/pos-settings/${encodeURIComponent(record.key)}`,
+        {
+          method: 'PATCH',
+          body: { value: String(record.value ?? '') }
+        }
       );
-      throwIfError(error);
-      if (data?.updated_at) rememberVersion(collection, record.id, data.updated_at);
-      const saved = data?.ingredient_id
-        ? mapDatabaseRecord(collection, data)
-        : { ...record, updatedAt: data?.updated_at || record.updatedAt };
+      if (!setting || typeof setting !== 'object'
+        || setting.setting_key !== record.key
+        || typeof setting.setting_value !== 'string') {
+        throw new Error('The administrative API returned an invalid POS setting.');
+      }
+      const saved = mapDatabaseRecord(collection, setting);
+      publishCollectionChange(collection, 'updated', record.id);
+      return saved;
+    }
+    if (collection === 'wasteLogs') {
+      const { waste } = await requestBackendApi('/api/waste/ingredients', {
+        method: 'POST',
+        body: {
+          id: record.id,
+          ingredientId: record.ingredientId,
+          quantity: record.quantity,
+          reason: record.reason,
+          productionLogId: record.productionLogId || null,
+          notes: record.notes || ''
+        }
+      });
+      if (!waste || typeof waste !== 'object') {
+        throw new Error('The backend API returned an invalid ingredient waste record.');
+      }
+      const saved = mapDatabaseRecord(collection, waste);
       publishCollectionChange(collection, 'waste-recorded', record.id);
       return saved;
     }
     if (collection === 'preparedFoodWasteLogs') {
-      const { data, error } = await withSaveTimeout(
-        signal => abortableRequest(window.supabaseClient.rpc('costtrack_log_prepared_food_waste', { payload: row }), signal),
-        'Prepared-food waste save'
-      );
-      throwIfError(error);
-      const saved = data?.id ? mapDatabaseRecord(collection, data) : record;
+      const { waste } = await requestBackendApi('/api/waste/prepared-food', {
+        method: 'POST',
+        body: {
+          id: record.id,
+          dishName: record.dishName,
+          productionBatchId: record.productionBatchId || null,
+          quantity: record.quantity,
+          reason: record.reason,
+          date: record.date,
+          notes: record.notes || ''
+        }
+      });
+      if (!waste || typeof waste !== 'object') {
+        throw new Error('The backend API returned an invalid prepared-food waste record.');
+      }
+      const saved = mapDatabaseRecord(collection, waste);
       publishCollectionChange(collection, 'waste-recorded', record.id);
       return saved;
     }
@@ -1304,17 +1386,32 @@ window.supabaseRecord = {
     let result;
     if (collection === 'ingredients') {
       if (version == null && storedVersion) throw new Error('This product changed in another session. Reload the page before saving your change.');
-      const { data, error } = await withSaveTimeout(
-        signal => abortableRequest(window.supabaseClient.rpc('costtrack_save_product', {
-          payload: row,
-          expected_updated_at: version || null
-        }), signal),
-        'Product save'
+      const product = {
+        name: record.name,
+        category: record.category,
+        unit: record.unit,
+        minimum: record.minimum,
+        preferredSupplier: record.preferredSupplier || '',
+        trackExpiry: record.trackExpiry === true,
+        shelfLifeDays: record.shelfLifeDays == null ? null : Number(record.shelfLifeDays),
+        notes: record.notes || ''
+      };
+      const isUpdate = version != null;
+      const result = await requestBackendApi(
+        isUpdate ? `/api/inventory/products/${encodeURIComponent(record.id)}` : '/api/inventory/products',
+        {
+          method: isUpdate ? 'PATCH' : 'POST',
+          body: isUpdate
+            ? { ...product, expectedUpdatedAt: version }
+            : { id: record.id, ...product }
+        }
       );
-      throwIfError(error);
-      if (data?.updated_at) rememberVersion(collection, record.id, data.updated_at);
-      const saved = data ? mapDatabaseRecord(collection, data) : record;
-      publishCollectionChange(collection, 'updated', record.id);
+      if (!result?.product || typeof result.product !== 'object') {
+        throw new Error('The inventory API returned an invalid product.');
+      }
+      if (result.product.updated_at) rememberVersion(collection, record.id, result.product.updated_at);
+      const saved = mapDatabaseRecord(collection, result.product);
+      publishCollectionChange(collection, isUpdate ? 'updated' : 'created', record.id);
       return saved;
     }
     if (collection === 'recipes') {
@@ -1338,6 +1435,56 @@ window.supabaseRecord = {
       publishCollectionChange(collection, 'updated', record.id);
       return saved;
     }
+    if (collection === 'reservations') {
+      const reservation = { ...row };
+      delete reservation.created_at;
+      const isUpdate = version != null;
+      const saved = await requestBackendApi(
+        isUpdate
+          ? `/api/staff/reservations/${encodeURIComponent(record.id)}`
+          : '/api/staff/reservations',
+        {
+          method: isUpdate ? 'PATCH' : 'POST',
+          body: isUpdate
+            ? { ...reservation, expected_updated_at: version }
+            : reservation
+        }
+      );
+      if (!saved?.reservation || typeof saved.reservation !== 'object') {
+        throw new Error('The reservation API returned an invalid reservation.');
+      }
+      if (saved.reservation.updated_at) rememberVersion(collection, record.id, saved.reservation.updated_at);
+      publishCollectionChange(collection, isUpdate ? 'updated' : 'created', record.id);
+      return mapDatabaseRecord(collection, saved.reservation);
+    }
+    if (collection === 'restaurantTables') {
+      const tableRecord = {
+        id: record.id,
+        seats: Number(row.seats),
+        table_type: row.table_type,
+        area: row.area,
+        x: Number(row.x),
+        y: Number(row.y)
+      };
+      const isUpdate = version != null;
+      const saved = await requestBackendApi(
+        isUpdate
+          ? `/api/tables/${encodeURIComponent(record.id)}`
+          : '/api/tables',
+        {
+          method: isUpdate ? 'PATCH' : 'POST',
+          body: isUpdate
+            ? { ...tableRecord, expected_updated_at: version }
+            : tableRecord
+        }
+      );
+      if (!saved?.table || typeof saved.table !== 'object') {
+        throw new Error('The table API returned an invalid table.');
+      }
+      if (saved.table.updated_at) rememberVersion(collection, record.id, saved.table.updated_at);
+      publishCollectionChange(collection, isUpdate ? 'updated' : 'created', record.id);
+      return mapDatabaseRecord(collection, saved.table);
+    }
     if (version) {
       result = await withSaveTimeout(signal => abortableRequest(
         window.supabaseClient.from(table).update(row).eq('id', record.id).eq('updated_at', version).select('updated_at').maybeSingle(),
@@ -1359,11 +1506,30 @@ window.supabaseRecord = {
   },
   async remove(collection, recordId, expectedVersion) {
     if (collection === 'users') throw new Error('User accounts must be managed through Supabase Auth.');
+    if (['inventoryTransactions', 'inventoryBatches', 'physicalCounts'].includes(collection)) {
+      throw new Error('Inventory movements, batches, and counts cannot be deleted from the browser.');
+    }
+    if (['productionLogs', 'wasteLogs', 'preparedFoodWasteLogs'].includes(collection)) {
+      throw new Error('Production and waste history records are append-only.');
+    }
     const table = tableForCollection[collection];
     if (!table) throw new Error(`Unknown data collection: ${collection}`);
     const storedVersion = recordVersions.get(`${collection}:${recordId}`);
     const version = expectedVersion === undefined ? storedVersion : expectedVersion;
     if (version == null && storedVersion) throw new Error('This record changed in another session. Reload the page before deleting it.');
+    if (collection === 'reservations' || collection === 'restaurantTables') {
+      if (!version) throw new Error('Reload this record before deleting it.');
+      const path = collection === 'reservations'
+        ? `/api/staff/reservations/${encodeURIComponent(recordId)}`
+        : `/api/tables/${encodeURIComponent(recordId)}`;
+      await requestBackendApi(path, {
+        method: 'DELETE',
+        body: { expected_updated_at: version }
+      });
+      recordVersions.delete(`${collection}:${recordId}`);
+      publishCollectionChange(collection, 'deleted', recordId);
+      return;
+    }
     let request = window.supabaseClient.from(table).delete().eq('id', recordId);
     if (version) request = request.eq('updated_at', version);
     const { data, error } = await request.select('id');
@@ -1484,29 +1650,45 @@ window.supabaseRecord = {
     }
   },
   async receiveDelivery(payload) {
-    const { data, error } = await withSaveTimeout(
-      signal => abortableRequest(window.supabaseClient.rpc('costtrack_receive_delivery', {
-        payload: {
-          supplier_name: payload.supplierName,
-          invoice_number: payload.invoiceNumber,
-          invoice_date: dateValue(payload.invoiceDate),
-          received_date: dateValue(payload.receivedDate),
-          note: payload.note || '',
-          lines: payload.lines.map(line => ({
-            id: line.id,
-            ingredient_id: line.ingredientId,
-            quantity: line.quantity,
-            unit_cost: line.unitCost,
-            batch_code: line.batchCode || null,
-            expiration_date: line.expirationDate ? dateValue(line.expirationDate) : null
-          }))
-        }
-      }), signal),
-      'Delivery save'
-    );
-    throwIfError(error);
+    const { receipt } = await requestBackendApi('/api/inventory/receiving', {
+      method: 'POST',
+      body: {
+        supplierName: payload.supplierName,
+        invoiceNumber: payload.invoiceNumber || '',
+        invoiceDate: payload.invoiceDate,
+        receivedDate: payload.receivedDate,
+        note: payload.note || '',
+        lines: payload.lines.map(line => ({
+          id: line.id,
+          ingredientId: line.ingredientId,
+          quantity: line.quantity,
+          unitCost: line.unitCost,
+          batchCode: line.batchCode || '',
+          expirationDate: line.expirationDate || null
+        }))
+      }
+    });
+    if (!receipt || typeof receipt !== 'object') {
+      throw new Error('The inventory API returned an invalid receipt.');
+    }
     publishRealtimeChange('inventory-updated', 'received');
-    return data;
+    return receipt;
+  },
+  async recordInventoryAdjustment(payload) {
+    const { adjustment } = await requestBackendApi('/api/inventory/adjustments', {
+      method: 'POST',
+      body: {
+        id: payload.id,
+        ingredientId: payload.ingredientId,
+        actual: payload.actual,
+        ...(payload.date ? { countDate: payload.date } : {})
+      }
+    });
+    if (!adjustment || typeof adjustment !== 'object') {
+      throw new Error('The inventory API returned an invalid stock adjustment.');
+    }
+    publishRealtimeChange('inventory-updated', 'count-adjusted', payload.ingredientId);
+    return mapDatabaseRecord('physicalCounts', adjustment);
   },
   async getExpectedCovers(serviceDate, mealPeriod) {
     const { data, error } = await window.supabaseClient.rpc('get_expected_covers', {
@@ -1541,13 +1723,17 @@ window.supabaseRecord = {
     }));
   },
   async startProductionBatches(recipeId, serviceDate, batchIds) {
-    const { data, error } = await window.supabaseClient.rpc('costtrack_start_production_batches', {
-      recipe_id_value: recipeId,
-      service_date_value: dateValue(serviceDate),
-      batch_ids: batchIds
+    const { batches } = await requestBackendApi('/api/production/batches', {
+      method: 'POST',
+      body: {
+        recipeId,
+        serviceDate: dateValue(serviceDate),
+        batches: batchIds
+      }
     });
-    throwIfError(error);
-    const batches = data || [];
+    if (!Array.isArray(batches)) {
+      throw new Error('The backend API returned an invalid production batch list.');
+    }
     if (batches.length) {
       publishRealtimeChange('inventory-updated', 'production-consumed');
     }
@@ -1575,120 +1761,168 @@ window.supabaseRecord = {
     }));
   },
   async completeProductionBatch(batchId) {
-    const { data, error } = await window.supabaseClient.rpc('costtrack_complete_production_batch', {
-      batch_id_value: batchId
+    const { batch } = await requestBackendApi(
+      `/api/production/batches/${encodeURIComponent(batchId)}/complete`,
+      { method: 'POST', body: {} }
+    );
+    if (!batch || typeof batch !== 'object') {
+      throw new Error('The backend API returned an invalid completed production batch.');
+    }
+    publishRealtimeChange('inventory-updated', 'production-completed', batchId);
+    return batch;
+  },
+  async posSaveBill(payload) {
+    let data;
+    try {
+      data = await requestBackendApi('/api/pos/bills', {
+        method: 'POST',
+        body: {
+          billId: payload.billId || null,
+          customerName: payload.customerName,
+          notes: payload.notes || '',
+          reservationId: payload.reservationId || null,
+          adultCount: payload.adultCount,
+          seniorCount: payload.seniorCount,
+          kidsCount: payload.kidsCount,
+          compedCount: payload.compedCount,
+          discountId: payload.discountId || null,
+          discountReason: payload.discountReason || '',
+          extraLines: payload.extraLines || [],
+          idempotencyKey: payload.idempotencyKey || null,
+          tableId: payload.tableId || null,
+          chargeExtraPax: Boolean(payload.chargeExtraPax)
+        }
+      });
+    } catch (error) {
+      if (/timed out/i.test(error?.message || '')) {
+        throw new Error('Bill save timed out after 15 seconds. The server may still finish the request. Retry from this same form to reuse its idempotency key, or reload the bill list before starting another bill.');
+      }
+      throw error;
+    }
+    if (!data || typeof data !== 'object') {
+      throw new Error('The backend API returned an invalid bill-save response.');
+    }
+    publishRealtimeChange('pos-updated', 'bill-saved', data?.bill?.id || payload.billId || undefined);
+    return data;
+  },
+  async posSeatAndOpenWalkIn(payload) {
+    let data;
+    try {
+      data = await requestBackendApi('/api/pos/walk-ins', {
+        method: 'POST',
+        body: {
+          customerName: payload.customerName || 'Walk-in guest',
+          phone: payload.phone || '',
+          email: payload.email || '',
+          date: dateValue(payload.date),
+          time: timeValue(payload.time),
+          tableId: payload.tableId,
+          adultCount: payload.adultCount,
+          seniorCount: payload.seniorCount,
+          kidsCount: payload.kidsCount,
+          notes: payload.notes || '',
+          idempotencyKey: payload.idempotencyKey
+        }
+      });
+    } catch (error) {
+      if (/timed out/i.test(error?.message || '')) {
+        throw new Error('Walk-in seat-and-bill request timed out after 15 seconds. The server may still finish it. Retry from this same form to reuse its idempotency key, or reload the Walk-in and bill lists before starting another request.');
+      }
+      throw error;
+    }
+    if (!data || typeof data !== 'object') {
+      throw new Error('The backend API returned an invalid Walk-in response.');
+    }
+    publishRealtimeChange('pos-updated', 'created', data?.bill?.id);
+    return data;
+  },
+  async posCloseBill(billId, tenderedAmount, idempotencyKey) {
+    let data;
+    try {
+      data = await requestBackendApi(`/api/pos/bills/${encodeURIComponent(billId)}/close`, {
+        method: 'POST',
+        body: { tenderedAmount, idempotencyKey }
+      });
+    } catch (error) {
+      if (/timed out/i.test(error?.message || '')) {
+        throw new Error('Bill close timed out after 15 seconds. The server may still finish it. Retry from this same payment form to reuse its idempotency key, or reload Cashier and check the bill status before retrying.');
+      }
+      throw error;
+    }
+    if (!data || typeof data !== 'object') {
+      throw new Error('The backend API returned an invalid bill-close response.');
+    }
+    publishRealtimeChange('pos-updated', 'bill-closed', billId);
+    return data;
+  },
+  async posRequestBillVoid(billId, reason) {
+    const data = await requestBackendApi(
+      `/api/pos/bills/${encodeURIComponent(billId)}/void-requests`,
+      { method: 'POST', body: { reason } }
+    );
+    if (!data || typeof data !== 'object') {
+      throw new Error('The backend API returned an invalid void-request response.');
+    }
+    publishRealtimeChange('pos-updated', 'approval-updated', billId);
+    return data;
+  },
+  async posDecideBillApproval(approvalId, decision, reason) {
+    const data = await requestBackendApi(
+      `/api/pos/approvals/${encodeURIComponent(approvalId)}/decision`,
+      { method: 'POST', body: { decision, reason: reason || '' } }
+    );
+    if (!data || typeof data !== 'object') {
+      throw new Error('The backend API returned an invalid approval response.');
+    }
+    publishRealtimeChange('pos-updated', 'approval-updated', approvalId);
+    return data;
+  },
+  async posOpenShift(openingCash, notes) {
+    const data = await requestBackendApi('/api/pos/shifts', {
+      method: 'POST',
+      body: { openingCash, notes: notes || '' }
+    });
+    if (!data || typeof data !== 'object') {
+      throw new Error('The backend API returned an invalid opened-shift response.');
+    }
+    publishRealtimeChange('pos-updated', 'shift-opened', data?.shift?.id);
+    return data;
+  },
+  async posShiftSummary(shiftId) {
+    const { data, error } = await window.supabaseClient.rpc('pos_shift_summary', {
+      p_shift_id: shiftId
     });
     throwIfError(error);
     return data;
   },
-  async posSaveBill(payload) {
-    const controller = new AbortController();
-    let timedOut = false;
-    let timeoutId;
-    try {
-      const request = window.supabaseClient.rpc('pos_save_bill_phase3', {
-        p_bill_id: payload.billId || null,
-        p_customer_name: payload.customerName,
-        p_notes: payload.notes || '',
-        p_reservation_id: payload.reservationId || null,
-        p_adult_count: payload.adultCount,
-        p_senior_count: payload.seniorCount,
-        p_kids_count: payload.kidsCount,
-        p_comped_count: payload.compedCount,
-        p_discount_id: payload.discountId || null,
-        p_discount_reason: payload.discountReason || '',
-        p_extra_lines: payload.extraLines || [],
-        p_idempotency_key: payload.idempotencyKey || null,
-        p_table_id: payload.tableId || null,
-        p_charge_extra_pax: Boolean(payload.chargeExtraPax)
-      }).abortSignal(controller.signal);
-      const timeout = new Promise((resolve, reject) => {
-        timeoutId = window.setTimeout(() => {
-          timedOut = true;
-          controller.abort();
-          reject(new Error('Bill save timed out after 15 seconds.'));
-        }, POS_BILL_SAVE_TIMEOUT_MS);
-      });
-      const { data, error } = await Promise.race([request, timeout]);
-      throwIfError(error);
-      publishRealtimeChange('pos-updated', 'bill-saved', data?.bill?.id || payload.billId || undefined);
-      return data;
-    } catch (error) {
-      if (timedOut) {
-        throw new Error('Bill save timed out after 15 seconds. The server may still finish the request. Retry from this same form to reuse its idempotency key, or reload the bill list before starting another bill.');
-      }
-      throw error;
-    } finally {
-      window.clearTimeout(timeoutId);
+  async posCloseShift(shiftId, countedCash, notes) {
+    const data = await requestBackendApi(
+      `/api/pos/shifts/${encodeURIComponent(shiftId)}/close`,
+      { method: 'POST', body: { countedCash, notes: notes || '' } }
+    );
+    if (!data || typeof data !== 'object') {
+      throw new Error('The backend API returned an invalid shift-close response.');
     }
+    if (data?.blocked) {
+      publishRealtimeChange('pos-updated', 'changed', shiftId);
+    } else {
+      publishRealtimeChange('pos-updated', 'shift-closed', shiftId);
+    }
+    return data;
   },
-  async posSeatAndOpenWalkIn(payload) {
-    const controller = new AbortController();
-    let timedOut = false;
-    let timeoutId;
-    try {
-      const request = window.supabaseClient.rpc('pos_seat_and_open_walkin', {
-        p_customer_name: payload.customerName || 'Walk-in guest',
-        p_phone: payload.phone || '',
-        p_email: payload.email || '',
-        p_reservation_date: payload.date,
-        p_reservation_time: payload.time,
-        p_table_id: payload.tableId,
-        p_adult_count: payload.adultCount,
-        p_senior_count: payload.seniorCount,
-        p_kids_count: payload.kidsCount,
-        p_notes: payload.notes || '',
-        p_idempotency_key: payload.idempotencyKey
-      }).abortSignal(controller.signal);
-      const timeout = new Promise((resolve, reject) => {
-        timeoutId = window.setTimeout(() => {
-          timedOut = true;
-          controller.abort();
-          reject(new Error('Walk-in seat-and-bill request timed out after 15 seconds.'));
-        }, POS_BILL_SAVE_TIMEOUT_MS);
-      });
-      const { data, error } = await Promise.race([request, timeout]);
-      throwIfError(error);
-      publishRealtimeChange('pos-updated', 'created');
-      return data;
-    } catch (error) {
-      if (timedOut) {
-        throw new Error('Walk-in seat-and-bill request timed out after 15 seconds. The server may still finish it. Retry from this same form to reuse its idempotency key, or reload the Walk-in and bill lists before starting another request.');
+  async posRecordCashMovement(shiftId, movementType, amount, reason, idempotencyKey) {
+    const data = await requestBackendApi(
+      `/api/pos/shifts/${encodeURIComponent(shiftId)}/cash-movements`,
+      {
+        method: 'POST',
+        body: { movementType, amount, reason, idempotencyKey }
       }
-      throw error;
-    } finally {
-      window.clearTimeout(timeoutId);
+    );
+    if (!data || typeof data !== 'object') {
+      throw new Error('The backend API returned an invalid cash-movement response.');
     }
-  },
-  async posCloseBill(billId, tenderedAmount, idempotencyKey) {
-    const controller = new AbortController();
-    let timedOut = false;
-    let timeoutId;
-    try {
-      const request = window.supabaseClient.rpc('pos_close_bill_phase3', {
-        p_bill_id: billId,
-        p_tendered_amount: tenderedAmount,
-        p_idempotency_key: idempotencyKey
-      }).abortSignal(controller.signal);
-      const timeout = new Promise((resolve, reject) => {
-        timeoutId = window.setTimeout(() => {
-          timedOut = true;
-          controller.abort();
-          reject(new Error('Bill close timed out after 15 seconds.'));
-        }, POS_BILL_SAVE_TIMEOUT_MS);
-      });
-      const { data, error } = await Promise.race([request, timeout]);
-      throwIfError(error);
-      publishRealtimeChange('pos-updated', 'bill-closed', billId);
-      return data;
-    } catch (error) {
-      if (timedOut) {
-        throw new Error('Bill close timed out after 15 seconds. The server may still finish it. Retry from this same payment form to reuse its idempotency key, or reload Cashier and check the bill status before retrying.');
-      }
-      throw error;
-    } finally {
-      window.clearTimeout(timeoutId);
-    }
+    publishRealtimeChange('pos-updated', 'cash-recorded', shiftId);
+    return data;
   },
   async posListUnresolvedStaleBookings() {
     const controller = new AbortController();
@@ -1732,108 +1966,32 @@ window.supabaseRecord = {
   async posResolveStaleBooking(payload) {
     const reservationId = String(payload?.reservationId || '').trim();
     if (!reservationId) throw new Error('A reservation ID is required.');
-    const controller = new AbortController();
-    let timedOut = false;
-    let timeoutId;
     try {
-      const request = window.supabaseClient.rpc('pos_resolve_stale_booking', {
-        p_reservation_id: reservationId,
-        p_outcome: payload.outcome,
-        p_reason: payload.reason,
-        p_confirm_no_meal: payload.confirmNoMeal,
-        p_deposit_action: payload.depositAction || null,
-        p_deposit_reason: payload.depositReason || '',
-        p_idempotency_key: payload.idempotencyKey
-      }).abortSignal(controller.signal);
-      const timeout = new Promise((resolve, reject) => {
-        timeoutId = window.setTimeout(() => {
-          timedOut = true;
-          controller.abort();
-          reject(new Error('Stale booking resolution timed out after 15 seconds.'));
-        }, POS_BILL_SAVE_TIMEOUT_MS);
-      });
-      const { data, error } = await Promise.race([request, timeout]);
-      throwIfError(error);
+      const { result } = await requestBackendApi(
+        `/api/staff/reservations/${encodeURIComponent(reservationId)}/resolve-stale-booking`,
+        {
+          method: 'POST',
+          body: {
+            outcome: payload.outcome,
+            reason: payload.reason,
+            confirm_no_meal: payload.confirmNoMeal,
+            deposit_action: payload.depositAction || null,
+            deposit_reason: payload.depositReason || '',
+            idempotency_key: payload.idempotencyKey
+          }
+        }
+      );
+      if (!result || typeof result !== 'object') {
+        throw new Error('The backend API returned an invalid stale booking resolution.');
+      }
       publishRealtimeChange('pos-updated', 'booking-resolved', reservationId);
-      return data;
+      return result;
     } catch (error) {
-      if (timedOut) {
+      if (/timed out/i.test(error?.message || '')) {
         throw new Error('Stale booking resolution timed out after 15 seconds. The server may still finish it. Retry from this same dialog to reuse its idempotency key, or reload the Unresolved list before starting another resolution.');
       }
       throw error;
-    } finally {
-      window.clearTimeout(timeoutId);
     }
-  },
-  async posRequestBillVoid(billId, reason) {
-    const { data, error } = await withSaveTimeout(
-      signal => abortableRequest(window.supabaseClient.rpc('pos_request_bill_void_phase3', {
-        p_bill_id: billId,
-        p_reason: reason
-      }), signal),
-      'Void request'
-    );
-    throwIfError(error);
-    publishRealtimeChange('pos-updated', 'approval-updated', billId);
-    return data;
-  },
-  async posDecideBillApproval(approvalId, decision, reason) {
-    const { data, error } = await withSaveTimeout(
-      signal => abortableRequest(window.supabaseClient.rpc('pos_decide_bill_approval_phase3', {
-        p_approval_id: approvalId,
-        p_decision: decision,
-        p_decision_reason: reason || ''
-      }), signal),
-      'Approval save'
-    );
-    throwIfError(error);
-    publishRealtimeChange('pos-updated', 'approval-updated', approvalId);
-    return data;
-  },
-  async posOpenShift(openingCash, notes) {
-    const { data, error } = await withSaveTimeout(
-      signal => abortableRequest(window.supabaseClient.rpc('pos_open_shift', {
-        p_opening_cash: openingCash, p_notes: notes || ''
-      }), signal),
-      'Shift save'
-    );
-    throwIfError(error);
-    publishRealtimeChange('pos-updated', 'shift-opened', data?.shift?.id);
-    return data;
-  },
-  async posShiftSummary(shiftId) {
-    const { data, error } = await window.supabaseClient.rpc('pos_shift_summary', {
-      p_shift_id: shiftId
-    });
-    throwIfError(error);
-    return data;
-  },
-  async posCloseShift(shiftId, countedCash, notes) {
-    const { data, error } = await withSaveTimeout(
-      signal => abortableRequest(window.supabaseClient.rpc('pos_close_shift', {
-        p_shift_id: shiftId, p_counted_cash: countedCash, p_notes: notes || ''
-      }), signal),
-      'Shift close'
-    );
-    throwIfError(error);
-    if (data?.blocked) {
-      publishRealtimeChange('pos-updated', 'changed', shiftId);
-    } else {
-      publishRealtimeChange('pos-updated', 'shift-closed', shiftId);
-    }
-    return data;
-  },
-  async posRecordCashMovement(shiftId, movementType, amount, reason, idempotencyKey) {
-    const { data, error } = await withSaveTimeout(
-      signal => abortableRequest(window.supabaseClient.rpc('pos_record_cash_movement', {
-        p_shift_id: shiftId, p_movement_type: movementType,
-        p_amount: amount, p_reason: reason, p_idempotency_key: idempotencyKey
-      }), signal),
-      'Cash movement save'
-    );
-    throwIfError(error);
-    publishRealtimeChange('pos-updated', 'cash-recorded', shiftId);
-    return data;
   },
   async posRecordReservationDeposit(reservationId, amount, notes, idempotencyKey) {
     const { data, error } = await withSaveTimeout(
@@ -1873,9 +2031,14 @@ window.supabaseRecord = {
     return data;
   },
   async posRefreshNotifications() {
-    const { data, error } = await window.supabaseClient.rpc('pos_refresh_notifications');
-    throwIfError(error);
-    return data;
+    const result = await requestBackendApi('/api/notifications/pos-refresh', {
+      method: 'POST',
+      body: {}
+    });
+    if (!Number.isInteger(result?.createdCount) || result.createdCount < 0) {
+      throw new Error('The backend returned an invalid POS notification refresh count.');
+    }
+    return result.createdCount;
   },
   version(collection, recordId) {
     return recordVersions.get(`${collection}:${recordId}`) || null;

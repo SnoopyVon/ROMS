@@ -2,12 +2,24 @@ const cors = require('cors');
 const express = require('express');
 const { createClient } = require('@supabase/supabase-js');
 const rateLimit = require('express-rate-limit');
+const { ApiError } = require('./errors/api-error');
+const { errorHandler, sendApiError } = require('./errors/error-handler');
+const { createSupabaseStaffAuthenticator } = require('./authentication');
+const { createRequireStaff } = require('./middleware/require-staff');
+const { createInventoryRouter } = require('./inventory/routes');
+const { createProductionRouter } = require('./production/routes');
+const { createWasteRouter } = require('./waste/routes');
+const { createPosRouter } = require('./pos/routes');
+const { createReservationRouter, createTableRouter } = require('./reservations/routes');
+const { createNotificationRouter } = require('./notifications/routes');
+const { createAdminRouter } = require('./admin/routes');
 
 const RESERVATION_VALIDATION_CODES = new Set([
   'P0001',
   '22007',
   '22023',
   '22P02',
+  '23505',
   '23514'
 ]);
 
@@ -132,10 +144,13 @@ function createTurnstileVerifier({
 
 function createApp({
   supabaseUrl = process.env.SUPABASE_URL,
+  supabasePublishableKey = process.env.SUPABASE_PUBLISHABLE_KEY,
   supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY,
   allowedOrigins = [],
   trustProxyHops = 0,
   reservationClientFactory,
+  inventoryStaffAuthenticator,
+  serviceRoleClient,
   turnstileVerifier = createTurnstileVerifier(),
   onReservationCreated
 } = {}) {
@@ -160,6 +175,17 @@ function createApp({
       }
     }
   ));
+  const createServiceRoleClient = serviceRoleClient || (
+    supabaseUrl && supabaseServiceRoleKey
+      ? createClient(supabaseUrl, supabaseServiceRoleKey, {
+        auth: {
+          autoRefreshToken: false,
+          persistSession: false,
+          detectSessionInUrl: false
+        }
+      })
+      : null
+  );
   const app = express();
 
   app.set('trust proxy', trustProxyHops);
@@ -167,8 +193,8 @@ function createApp({
     origin(origin, callback) {
       callback(null, !origin || allowedOrigins.includes(origin));
     },
-    methods: ['GET', 'POST', 'OPTIONS'],
-    allowedHeaders: ['Content-Type']
+    methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization']
   }));
   app.use(express.json({ limit: '16kb' }));
 
@@ -177,21 +203,124 @@ function createApp({
     limit: Number(process.env.RESERVATION_RATE_LIMIT || 10),
     standardHeaders: 'draft-8',
     legacyHeaders: false,
-    message: { error: 'Too many reservation requests. Please try again later.' }
+    handler(request, response) {
+      sendApiError(response, new ApiError('Too many reservation requests. Please try again later.', {
+        statusCode: 429,
+        code: 'RATE_LIMIT_EXCEEDED'
+      }));
+    }
   });
   const turnstileVerificationLimiter = rateLimit({
     windowMs: Number(process.env.TURNSTILE_VERIFY_RATE_WINDOW_MS || 15 * 60 * 1000),
     limit: Number(process.env.TURNSTILE_VERIFY_RATE_LIMIT || 10),
     standardHeaders: 'draft-8',
     legacyHeaders: false,
-    message: { error: 'Too many Turnstile verification requests. Please try again later.' }
+    handler(request, response) {
+      sendApiError(response, new ApiError('Too many Turnstile verification requests. Please try again later.', {
+        statusCode: 429,
+        code: 'RATE_LIMIT_EXCEEDED'
+      }));
+    }
+  });
+  const inventoryLimiter = rateLimit({
+    windowMs: Number(process.env.INVENTORY_RATE_WINDOW_MS || 15 * 60 * 1000),
+    limit: Number(process.env.INVENTORY_RATE_LIMIT || 120),
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    handler(request, response) {
+      sendApiError(response, new ApiError('Too many inventory requests. Please try again later.', {
+        statusCode: 429,
+        code: 'RATE_LIMIT_EXCEEDED'
+      }));
+    }
+  });
+  const productionLimiter = rateLimit({
+    windowMs: Number(process.env.PRODUCTION_RATE_WINDOW_MS || 15 * 60 * 1000),
+    limit: Number(process.env.PRODUCTION_RATE_LIMIT || 120),
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    handler(request, response) {
+      sendApiError(response, new ApiError('Too many production requests. Please try again later.', {
+        statusCode: 429,
+        code: 'RATE_LIMIT_EXCEEDED'
+      }));
+    }
+  });
+  const wasteLimiter = rateLimit({
+    windowMs: Number(process.env.WASTE_RATE_WINDOW_MS || 15 * 60 * 1000),
+    limit: Number(process.env.WASTE_RATE_LIMIT || 120),
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    handler(request, response) {
+      sendApiError(response, new ApiError('Too many waste requests. Please try again later.', {
+        statusCode: 429,
+        code: 'RATE_LIMIT_EXCEEDED'
+      }));
+    }
+  });
+  const posLimiter = rateLimit({
+    windowMs: Number(process.env.POS_RATE_WINDOW_MS || 15 * 60 * 1000),
+    limit: Number(process.env.POS_RATE_LIMIT || 120),
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    handler(request, response) {
+      sendApiError(response, new ApiError('Too many POS requests. Please try again later.', {
+        statusCode: 429,
+        code: 'RATE_LIMIT_EXCEEDED'
+      }));
+    }
+  });
+  const reservationOperationsLimiter = rateLimit({
+    windowMs: Number(process.env.RESERVATION_API_RATE_WINDOW_MS || 15 * 60 * 1000),
+    limit: Number(process.env.RESERVATION_API_RATE_LIMIT || 120),
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    handler(request, response) {
+      sendApiError(response, new ApiError('Too many reservation and table requests. Please try again later.', {
+        statusCode: 429,
+        code: 'RATE_LIMIT_EXCEEDED'
+      }));
+    }
+  });
+  const notificationLimiter = rateLimit({
+    windowMs: Number(process.env.NOTIFICATION_RATE_WINDOW_MS || 15 * 60 * 1000),
+    limit: Number(process.env.NOTIFICATION_RATE_LIMIT || 240),
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    handler(request, response) {
+      sendApiError(response, new ApiError('Too many notification requests. Please try again later.', {
+        statusCode: 429,
+        code: 'RATE_LIMIT_EXCEEDED'
+      }));
+    }
+  });
+  const adminLimiter = rateLimit({
+    windowMs: Number(process.env.ADMIN_RATE_WINDOW_MS || 15 * 60 * 1000),
+    limit: Number(process.env.ADMIN_RATE_LIMIT || 30),
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    handler(request, response) {
+      sendApiError(response, new ApiError('Too many administrative requests. Please try again later.', {
+        statusCode: 429,
+        code: 'RATE_LIMIT_EXCEEDED'
+      }));
+    }
   });
 
   app.post('/api/reservations', reservationLimiter, async (request, response) => {
     if (!isValidReservationPayload(request.body)) {
-      return response.status(400).json({
-        error: 'A valid reservation name, date, time, and guest count are required.'
-      });
+      const message = 'A valid reservation name, date, time, and guest count are required.';
+      return sendApiError(response, new ApiError(message, {
+        statusCode: 400,
+        code: 'VALIDATION_ERROR',
+        details: {
+          issues: [{
+            field: 'body',
+            code: 'INVALID_RESERVATION',
+            message
+          }]
+        }
+      }));
     }
 
     const turnstileResult = await turnstileVerifier(
@@ -199,7 +328,10 @@ function createApp({
       request.ip
     );
     if (!turnstileResult.verified) {
-      return response.status(turnstileResult.status).json({ error: turnstileResult.error });
+      return sendApiError(response, new ApiError(turnstileResult.error, {
+        statusCode: turnstileResult.status,
+        code: 'TURNSTILE_VERIFICATION_FAILED'
+      }));
     }
 
     let result;
@@ -210,30 +342,44 @@ function createApp({
       });
     } catch (error) {
       console.error('Reservation service request failed.', error?.code || error?.name || 'unknown_error');
-      return response.status(503).json({
-        error: 'The reservation service is temporarily unavailable. Please try again.'
-      });
+      return sendApiError(response, new ApiError(
+        'The reservation service is temporarily unavailable. Please try again.',
+        { statusCode: 503, code: 'UPSTREAM_SERVICE_UNAVAILABLE' }
+      ));
     }
 
     if (result.error) {
       const { code, message } = result.error;
-      if (code === '23P01') {
-        return response.status(409).json({ error: message });
+      if (code === '23P01' || code === '23505') {
+        return sendApiError(response, new ApiError(
+          code === '23505'
+            ? 'An active reservation already exists for this contact at that date and time.'
+            : message,
+          {
+          statusCode: 409,
+          code: 'RESERVATION_CONFLICT'
+          }
+        ));
       }
       if (RESERVATION_VALIDATION_CODES.has(code)) {
-        return response.status(422).json({ error: message });
+        return sendApiError(response, new ApiError(message, {
+          statusCode: 422,
+          code: 'VALIDATION_ERROR'
+        }));
       }
       console.error('Reservation database request failed.', code || 'unknown_error');
-      return response.status(502).json({
-        error: 'The reservation service is temporarily unavailable. Please try again.'
-      });
+      return sendApiError(response, new ApiError(
+        'The reservation service is temporarily unavailable. Please try again.',
+        { statusCode: 502, code: 'UPSTREAM_SERVICE_ERROR' }
+      ));
     }
 
     if (typeof result.data !== 'string' || !result.data.trim()) {
       console.error('Reservation database returned an invalid response.');
-      return response.status(502).json({
-        error: 'The reservation service returned an invalid response. Please try again.'
-      });
+      return sendApiError(response, new ApiError(
+        'The reservation service returned an invalid response. Please try again.',
+        { statusCode: 502, code: 'UPSTREAM_INVALID_RESPONSE' }
+      ));
     }
 
     const reference = result.data;
@@ -246,29 +392,54 @@ function createApp({
   app.post('/api/verify-turnstile', turnstileVerificationLimiter, async (request, response) => {
     const result = await turnstileVerifier(request.body?.token, request.ip);
     if (!result.verified) {
-      return response.status(result.status).json({ error: result.error });
+      return sendApiError(response, new ApiError(result.error, {
+        statusCode: result.status,
+        code: 'TURNSTILE_VERIFICATION_FAILED'
+      }));
     }
     return response.status(200).json({ verified: true });
   });
+
+  const authenticateStaff = inventoryStaffAuthenticator
+    || (supabaseUrl && supabasePublishableKey
+      ? createSupabaseStaffAuthenticator(supabaseUrl, supabasePublishableKey)
+      : null);
+  const requireStaff = createRequireStaff(authenticateStaff, createServiceRoleClient);
+  app.use(
+    '/api/inventory',
+    inventoryLimiter,
+    createInventoryRouter({
+      requireStaff
+    })
+  );
+  app.use('/api/production', productionLimiter, createProductionRouter({ requireStaff }));
+  app.use('/api/waste', wasteLimiter, createWasteRouter({ requireStaff }));
+  app.use('/api/pos', posLimiter, createPosRouter({ requireStaff }));
+  app.use('/api/notifications', notificationLimiter, createNotificationRouter({ requireStaff }));
+  app.use('/api/admin', adminLimiter, createAdminRouter({ requireStaff }));
+  app.use(
+    '/api/staff/reservations',
+    reservationOperationsLimiter,
+    createReservationRouter({ requireStaff })
+  );
+  app.use(
+    '/api/tables',
+    reservationOperationsLimiter,
+    createTableRouter({ requireStaff })
+  );
 
   app.get('/api/health', (request, response) => {
     response.status(200).json({ status: 'ok' });
   });
 
   app.use((request, response) => {
-    response.status(404).json({ error: 'API route not found.' });
+    sendApiError(response, new ApiError('API route not found.', {
+      statusCode: 404,
+      code: 'NOT_FOUND'
+    }));
   });
 
-  app.use((error, request, response, next) => {
-    if (error?.type === 'entity.too.large') {
-      return response.status(413).json({ error: 'Reservation request is too large.' });
-    }
-    if (error instanceof SyntaxError && Object.prototype.hasOwnProperty.call(error, 'body')) {
-      return response.status(400).json({ error: 'Request body must be valid JSON.' });
-    }
-    console.error('API request failed.', error?.name || 'unknown_error');
-    return response.status(500).json({ error: 'The API could not process this request.' });
-  });
+  app.use(errorHandler);
 
   return app;
 }

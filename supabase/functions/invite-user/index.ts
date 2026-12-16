@@ -8,6 +8,7 @@ import {
   parseVerifiedAccountRecord,
   parseVerificationRecordPayload,
   isSupportedUserAction,
+  isUserManagementGatewayAuthorized,
   requiresAdministratorForUserAction,
 } from "./validation.ts";
 import {
@@ -22,7 +23,7 @@ import {
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":
-    "authorization, x-client-info, apikey, content-type",
+    "authorization, x-actor-access-token, x-client-info, apikey, content-type",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
   "Access-Control-Max-Age": "86400",
   "Content-Type": "application/json",
@@ -1493,7 +1494,38 @@ async function handleRequest(request: Request): Promise<Response> {
     }
 
     const authorization = request.headers.get("authorization") ?? "";
-    const token = getBearerToken(request);
+    const bearerToken = getBearerToken(request);
+    const bodyText = await request.text();
+    if (new TextEncoder().encode(bodyText).byteLength > MAX_BODY_BYTES) {
+      throw new HttpError(413, "Request body is too large.");
+    }
+    let parsedBody: unknown;
+    try {
+      parsedBody = JSON.parse(bodyText);
+    } catch {
+      throw new HttpError(400, "Request body must contain valid JSON.");
+    }
+    const body = getObject(parsedBody);
+    if (!isSupportedUserAction(body.action)) {
+      throw new HttpError(400, "A supported invitation or account action is required.");
+    }
+
+    let actorToken = bearerToken;
+    if (requiresAdministratorForUserAction(body.action)) {
+      const serviceRoleKey = requiredEnv("SUPABASE_SERVICE_ROLE_KEY");
+      if (!isUserManagementGatewayAuthorized(body.action, bearerToken, serviceRoleKey)) {
+        throw new HttpError(
+          401,
+          "Administrative actions must be submitted through the ROMS backend.",
+          "gateway_required",
+        );
+      }
+      actorToken = request.headers.get("x-actor-access-token") ?? "";
+      if (!/^[^\s]+$/.test(actorToken)) {
+        throw new HttpError(401, "A valid Administrator session is required.");
+      }
+    }
+
     const supabaseUrl = requiredEnv("SUPABASE_URL");
     const anonKey = requiredEnv("SUPABASE_ANON_KEY");
     const userClient = createClient(supabaseUrl, anonKey, {
@@ -1502,11 +1534,11 @@ async function handleRequest(request: Request): Promise<Response> {
         persistSession: false,
         detectSessionInUrl: false,
       },
-      global: { headers: { Authorization: authorization } },
+      global: { headers: { Authorization: `Bearer ${actorToken}` } },
     });
 
     const { data: userData, error: userError } = await userClient.auth.getUser(
-      token,
+      actorToken,
     );
     if (userError || !userData.user) {
       throw new HttpError(401, "The signed-in session is invalid or expired.");
@@ -1522,18 +1554,6 @@ async function handleRequest(request: Request): Promise<Response> {
       throw new HttpError(500, "Could not verify the signed-in user role.");
     }
 
-    const bodyText = await request.text();
-    if (new TextEncoder().encode(bodyText).byteLength > MAX_BODY_BYTES) {
-      throw new HttpError(413, "Request body is too large.");
-    }
-    let parsedBody: unknown;
-    try {
-      parsedBody = JSON.parse(bodyText);
-    } catch {
-      throw new HttpError(400, "Request body must contain valid JSON.");
-    }
-    const body = getObject(parsedBody);
-
     if (
       requiresAdministratorForUserAction(body.action) &&
       (
@@ -1546,9 +1566,6 @@ async function handleRequest(request: Request): Promise<Response> {
         "Only active Administrators can manage staff accounts and invitations.",
         "not_administrator",
       );
-    }
-    if (!isSupportedUserAction(body.action)) {
-      throw new HttpError(400, "A supported invitation or account action is required.");
     }
 
     const serviceClient = createServiceClient(

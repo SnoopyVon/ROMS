@@ -2,7 +2,7 @@
 
 ## Architecture
 
-ROMS uses Supabase as its backend-as-a-service and a small Node.js/Express API for public reservation submission:
+ROMS uses Supabase as its backend-as-a-service and a Node.js/Express API for public reservations and selected authenticated operational writes:
 
 ```text
 Browser reservation form
@@ -11,11 +11,31 @@ Browser reservation form
   -> Supabase RPC public_create_reservation
   -> Supabase PostgreSQL database
 
-Other browser modules
+Other browser modules and inventory reads outside migrated paths
   -> Supabase REST/PostgREST, RPC, Auth, Realtime, and Storage APIs
+
+Authenticated inventory writes
+  -> Express authentication and validation
+  -> server-only Supabase RPC wrappers
+  -> PostgreSQL inventory functions, triggers, and tables
+
+Authenticated production and waste writes
+  -> Express authentication, validation, and role checks
+  -> server-only Supabase RPC wrappers
+  -> PostgreSQL production/waste functions, triggers, and tables
+
+Authenticated POS and cashier-shift writes
+  -> Express authentication, validation, and role checks
+  -> server-only Supabase RPC wrappers
+  -> PostgreSQL cashier, payment, and bill transactions
+
+Authenticated reservation and table writes
+  -> Express authentication, validation, and role checks
+  -> server-only Supabase RPC wrappers
+  -> PostgreSQL reservation lifecycle and table-integrity triggers
 ```
 
-The Express API currently handles reservation creation only; other ROMS modules continue to use Supabase directly. Its source is in `server/`, and local setup is documented in [`EXPRESS-BACKEND-SETUP.md`](./EXPRESS-BACKEND-SETUP.md). The Supabase client used by the browser is created in `frontend/supabase-config.js` with the project URL and publishable key.
+The Express API handles public reservation creation; authenticated reservation, table, inventory, production, waste, POS, and cashier-shift writes; notification actions; and administrative user operations. Most operational reads continue to use Supabase directly. Its source is in `server/`, and local setup is documented in [`EXPRESS-BACKEND-SETUP.md`](./EXPRESS-BACKEND-SETUP.md). The Supabase client used by the browser is created in `frontend/supabase-config.js` with the project URL and publishable key.
 
 ## ROMS Express API
 
@@ -25,8 +45,47 @@ The public reservation page sends new booking requests to the custom API:
 | --- | --- |
 | `POST /api/reservations` | Validate the request shape, verify the Turnstile token, call the existing `public_create_reservation` RPC, and return the reservation reference. |
 | `POST /api/verify-turnstile` | Verify a Turnstile token for diagnostics. Reservation creation verifies its own token and does not rely on this separate route. |
+| `POST /api/inventory/products` | Create a product after staff authentication, role checks, validation, and active category/unit checks. |
+| `PATCH /api/inventory/products/:id` | Update product details with optimistic concurrency protection. |
+| `POST /api/inventory/products/:id/lifecycle` | Inspect or perform a supported product lifecycle action. |
+| `POST /api/inventory/receiving` | Validate a delivery and call the transactional Supabase receipt RPC. |
+| `POST /api/inventory/adjustments` | Record a physical stock count for the database stock-adjustment trigger. |
+| `GET /api/inventory/batches` | Return role-authorized inventory batch data. |
+| `POST /api/production/batches` | Start up to three validated production batches for an active recipe. |
+| `POST /api/production/batches/:batchId/complete` | Complete a batch, deduct recipe ingredients, and write production history transactionally. |
+| `POST /api/waste/ingredients` | Record append-only ingredient waste and apply its stock deduction. |
+| `POST /api/waste/prepared-food` | Record append-only prepared-food waste without changing ingredient stock. |
+| `POST /api/pos/shifts` | Open an authenticated cashier shift with validated opening cash. |
+| `POST /api/pos/shifts/:shiftId/close` | Reconcile and close a shift, or return the existing blocked result when bills or approvals remain. |
+| `POST /api/pos/shifts/:shiftId/cash-movements` | Record an idempotent paid-in or paid-out cash drawer movement. |
+| `POST /api/pos/bills` | Create or update an open bill; PostgreSQL calculates totals from trusted catalog prices. |
+| `POST /api/pos/bills/:billId/close` | Close a bill and record cash tender/payment transactionally. |
+| `POST /api/pos/bills/:billId/void-requests` | Submit a bill void request for approval. |
+| `POST /api/pos/approvals/:approvalId/decision` | Approve or reject a POS bill request (Manager/Administrator only). |
+| `POST /api/pos/walk-ins` | Seat a Walk-in and open its unpaid bill in the existing atomic database workflow. |
+| `POST /api/staff/reservations` | Create an authenticated reservation or Walk-in after contact, date/time, guest-count, package, and table checks. |
+| `PATCH /api/staff/reservations/:id` | Update a reservation, approve/cancel it, or assign a table with state, capacity, and overlap checks. |
+| `DELETE /api/staff/reservations/:id` | Delete a reservation with Manager/Administrator authorization and optimistic concurrency. |
+| `POST /api/staff/reservations/:id/resolve-stale-booking` | Resolve an eligible stale booking through the existing atomic workflow (Manager/Administrator only). |
+| `POST /api/tables` | Create a restaurant table (Manager/Administrator only). |
+| `PATCH /api/tables/:id` | Update table layout/capacity with active reservation capacity checks (Manager/Administrator only). |
+| `DELETE /api/tables/:id` | Delete a table with Manager/Administrator authorization and concurrency protection. |
+| `POST /api/tables/:id/clean` | Mark a table clean (Administrator, Manager, Receptionist). |
+| `GET /api/notifications/read-state` | Read role-scoped notification read keys through the service-role gateway. |
+| `GET /api/notifications/resolved-state` | Read Manager/Administrator notification resolution state. |
+| `POST /api/notifications/read` | Mark existing role-visible notification keys read. |
+| `POST /api/notifications/unread` | Mark existing role-visible notification keys unread. |
+| `POST /api/notifications/resolve` | Resolve existing notifications (Manager/Administrator only). |
+| `POST /api/notifications/pos-refresh` | Refresh POS notification records (Manager/Administrator only). |
+| `POST /api/admin/user-management` | Validate and proxy supported Administrator account/invitation actions through the internal Edge Function gateway. |
+| `PATCH /api/admin/users/:id/role` | Change a staff role with audit reason and Administrator safeguards. |
+| `PATCH /api/admin/pos-settings/:key` | Update allowlisted POS or business-event settings with Administrator authorization and server-side range checks. |
+| `POST /api/admin/verification-evidence/:folderId/:kind` | Upload one validated private JPG/PNG item (Administrator only). |
+| `DELETE /api/admin/verification-evidence` | Remove one or two actor-owned verification evidence objects. |
 
-The Express reservation route uses the server-only Supabase service-role key to call the reservation RPC after successful Turnstile Siteverify validation. The RPC is not executable by `anon` or `authenticated`, preventing browser clients from bypassing the Express security check. The publishable key remains in use for the realtime server. PostgreSQL remains authoritative for reservation validation, package pricing, rate limits, and database writes.
+Authenticated endpoints require `Authorization: Bearer <Supabase access token>`. Supabase Auth verifies the token, the API checks the active staff profile and route-specific role, and server-only service-role wrappers recheck the actor before writing. Migrations 065–069 revoke authenticated execution of migrated legacy write RPCs and direct inserts/updates/deletes for the affected operational tables; migration 069 also closes direct browser writes to POS settings and Storage writes for verification evidence. Responses use the shared `{ "success": false, "code": "...", "error": "..." }` error format.
+
+Public reservation creation still requires Turnstile verification before Express calls `public_create_reservation`. Authenticated reservation and table writes use the server-only key only after staff token/profile verification; their database wrappers recheck the actor's current role. The publishable key remains in use for staff token verification and the realtime server. PostgreSQL remains authoritative for POS totals, payment/shift state, transactional deposit application, reservation lifecycle, table capacity/overlap, and other database integrity checks.
 
 ## Base URL and endpoint meaning
 
@@ -70,8 +129,8 @@ Tables and views used by the application include:
 - `revenue_records` — revenue records
 - `waste_logs` — waste records
 - `physical_counts` — legacy stock-count records retained for historical reference; the standalone UI module has been retired
-- `reservations` — reservation records
-- `restaurant_tables` — restaurant table records
+- `reservations` — reservation records (browser read access; in-scope writes use Express)
+- `restaurant_tables` — restaurant table records (browser read access; writes use Express)
 - `buffet_rates` — buffet-rate records
 
 Examples:
@@ -94,12 +153,14 @@ Endpoint inventory and purpose:
 | `/rest/v1/ingredients` | GET | Read active and inactive product records; application writes use guarded RPCs |
 | `/rest/v1/recipes` | GET, POST, PATCH, DELETE | Read and manage recipe records when direct table access is used |
 | `/rest/v1/inventory_transactions` | GET, POST, PATCH, DELETE | Read and manage inventory movements |
-| `/rest/v1/production_logs` | GET, POST, PATCH, DELETE | Read and manage production records |
+| `/rest/v1/production_logs` | GET | Read production history; all writes use the authenticated Express production API |
 | `/rest/v1/revenue_records` | GET | Read historical revenue archive (read-only for application roles) |
-| `/rest/v1/waste_logs` | GET, validated POST | Read waste records; inserts are append-only and database-validated |
+| `/rest/v1/waste_logs` | GET | Read ingredient waste; writes use the authenticated Express waste API |
+| `/rest/v1/prepared_food_waste_logs` | GET | Read prepared-food waste; writes use the authenticated Express waste API |
+| `/rest/v1/production_batches` | SELECT | Read production tracking data; writes use the authenticated Express production API |
 | `/rest/v1/physical_counts` | GET, POST, PATCH, DELETE | Read and manage physical stock counts |
-| `/rest/v1/reservations` | GET, POST, PATCH, DELETE | Read and manage reservations |
-| `/rest/v1/restaurant_tables` | GET, POST, PATCH, DELETE | Read and manage restaurant tables |
+| `/rest/v1/reservations` | GET | Read reservations; writes are revoked for browser roles by migration 068 |
+| `/rest/v1/restaurant_tables` | GET | Read tables; writes are revoked for browser roles by migration 068 |
 | `/rest/v1/buffet_rates` | GET, POST, PATCH, DELETE | Read and manage buffet rates |
 
 Some sensitive product, recipe, waste, receiving, and production operations use RPC instead of direct table writes so the database can validate the complete transaction. The actual filters, selected columns, and version checks are defined in `frontend/supabase-config.js`.
@@ -108,13 +169,15 @@ Product lifecycle writes are performed through `costtrack_product_lifecycle(acti
 
 Form save requests use a 15-second client timeout. Once a write succeeds, the UI applies the returned/saved record locally and refreshes the collection separately. A failed refresh is reported as “Saved, but the list could not refresh” with a retry action; it does not change the database write result. A timed-out request is not proof that the server rolled back, so check the list before repeating a non-idempotent operation.
 
-Kitchen waste uses `costtrack_waste_server_time()` for the read-only Manila-local display and `costtrack_log_waste(payload)` for writes. The database ignores client-supplied dates/timestamps and sets the record time and `waste_date` from its current Asia/Manila time. Both the RPC and insert trigger require a supported reason; `Other` requires a non-blank note. The insert trigger remains append-only and deducts stock exactly once. Same-ID retries of the RPC return the original row, while reports continue grouping by `waste_date` and reason and calculating cost from the current ingredient cost. Migration 021 aligns direct-insert access with the RPC/UI roles (Administrator, Manager, Chef / Kitchen Staff); Inventory Clerk retains waste-report read access.
+Kitchen waste uses `costtrack_waste_server_time()` for the read-only Manila-local display and the authenticated Express waste API for writes. The API validates reason, quantity, and notes; the server-only database wrapper locks and rechecks the active ingredient before invoking the existing stock deduction. PostgreSQL continues setting raw-waste timestamps and Manila dates, enforcing append-only behavior, and deducting stock exactly once. The existing idempotent database RPCs remain behind the gateway. Prepared-food waste remains stock-neutral and validates its optional ready-batch reference in PostgreSQL.
 
 ### Buffet recipe costing (migration 022)
 
 Recipes are production formulas, not individually sold items. `costtrack_load_recipes()` returns active state and production fields without exposing legacy `menu_price`; `save_recipe(payload, expected_updated_at)` preserves the stored legacy price without accepting or using a new one. `batch_yield` is the portions per base recipe and remains the stock-scaling basis; `prep_target` remains the separate daily target. Only Administrators and Managers may manage recipes or read recipe costs. Inactive recipes remain readable but the database rejects starting new production batches with them.
 
 The production-log insert trigger records `batch_cost_snapshot` and `cost_snapshot_at` atomically with the stock movement. The snapshot is the total cost of the completed production quantity, including the recipe wastage allowance. It is not updated when recipes or ingredient costs later change. Existing production logs are not backfilled and continue to use current-cost estimates in reports. `pos_revenue_report(food_cost)` and `report_analytics(production)` prefer snapshots where present.
+
+Production batches are started and completed through the authenticated Express production endpoints. Completion still invokes the existing atomic database operation, which records the production log, marks the batch Ready, snapshots cost, and consumes recipe ingredients in one transaction. Starting and completing require an active Administrator, Manager, or Chef / Kitchen Staff profile. Migration 066 revokes authenticated calls to the legacy start/complete RPCs and direct writes to production history and batch tables; production-history and batch reads remain available to their existing roles.
 
 Apply `supabase/022_buffet_recipe_cost_snapshots.sql` after 021, then run `supabase/022_buffet_recipe_cost_snapshots_acceptance.sql`. The rollback restores the pre-022 RPC behavior but deliberately retains the additive active-state and snapshot columns so rollback does not discard data.
 
@@ -144,7 +207,7 @@ RPC functions used by the application:
 | `public_get_reservation_status` | Retrieve public reservation status |
 | `pos_reservation_deposit_history` | Read a reservation’s deposit and action history |
 | `pos_list_unresolved_stale_bookings` | Read past unresolved bookings for Front of House roles |
-| `pos_resolve_stale_booking` | Atomically resolve an eligible past reservation and any held deposit |
+| `pos_resolve_stale_booking` | Internal atomic database operation, called through the authenticated Express wrapper after migration 068 |
 | `report_analytics` | Return report and analytics data |
 | `pos_revenue_report` | Return Manager/Administrator closed-bill revenue, customer, shift, and food-cost reports |
 | `costtrack_receive_delivery` | Record receiving, invoice lines, batches, and stock movements |
@@ -154,6 +217,20 @@ RPC functions used by the application:
 | `costtrack_load_production_history` | Load production history |
 | `costtrack_complete_production_batch` | Complete a production batch |
 | `pos_seat_and_open_walkin` | Atomically create a Seated Walk-in and its Open POS bill |
+| `costtrack_api_pos_open_shift` | Open a cashier shift through the Express-only gateway |
+| `costtrack_api_pos_close_shift` | Reconcile a cashier shift through the Express-only gateway |
+| `costtrack_api_pos_record_cash_movement` | Record paid-in/paid-out cash movements through Express |
+| `costtrack_api_pos_save_bill` | Create or update bills through the Express-only gateway |
+| `costtrack_api_pos_close_bill` | Record bill payments and close a bill transactionally |
+| `costtrack_api_pos_request_bill_void` | Create void approval requests through Express |
+| `costtrack_api_pos_decide_bill_approval` | Decide approvals and any associated cash refund through Express |
+| `costtrack_api_pos_seat_and_open_walkin` | Route the atomic Walk-in-and-bill workflow through Express |
+| `costtrack_api_save_reservation` | Validate and save an authenticated reservation through Express |
+| `costtrack_api_delete_reservation` | Delete a reservation with actor authorization and optimistic concurrency |
+| `costtrack_api_save_restaurant_table` | Save a table layout/capacity through Express |
+| `costtrack_api_delete_restaurant_table` | Delete a table through Express with optimistic concurrency |
+| `costtrack_api_mark_table_clean` | Mark a table clean through the authenticated staff gateway |
+| `costtrack_api_pos_resolve_stale_booking` | Route stale-booking resolution through Express to the existing atomic database workflow |
 
 Full RPC endpoint inventory:
 
@@ -171,7 +248,7 @@ Full RPC endpoint inventory:
 | `/rest/v1/rpc/public_get_reservation_status` | Return public status for a reservation |
 | `/rest/v1/rpc/pos_reservation_deposit_history` | Read reservation deposits and audit actions |
 | `/rest/v1/rpc/pos_list_unresolved_stale_bookings` | Return unresolved past bookings with bill and held-deposit summaries |
-| `/rest/v1/rpc/pos_resolve_stale_booking` | Resolve a stale booking and its held deposit atomically |
+| `/rest/v1/rpc/pos_resolve_stale_booking` | Internal atomic function; direct browser execution is revoked by migration 068 |
 | `/rest/v1/rpc/report_analytics` | Return report and analytics results |
 | `/rest/v1/rpc/pos_revenue_report` | Return guarded closed-bill revenue and operational report data |
 | `/rest/v1/rpc/costtrack_receive_delivery` | Save receiving data, batches, and inventory movements |
@@ -180,11 +257,17 @@ Full RPC endpoint inventory:
 | `/rest/v1/rpc/costtrack_start_production_batches` | Start selected production batches |
 | `/rest/v1/rpc/costtrack_load_production_history` | Load filtered production history |
 | `/rest/v1/rpc/costtrack_complete_production_batch` | Mark a production batch ready and apply its completion logic |
-| `/rest/v1/rpc/pos_seat_and_open_walkin` | Validate and atomically seat a Walk-in and open its server-priced bill |
+| `/rest/v1/rpc/pos_seat_and_open_walkin` | Internal transactional function; authenticated browser execution is revoked by migration 067 |
+| `/rest/v1/rpc/costtrack_api_save_reservation` | Server-only authenticated reservation create/update wrapper |
+| `/rest/v1/rpc/costtrack_api_delete_reservation` | Server-only reservation delete wrapper |
+| `/rest/v1/rpc/costtrack_api_save_restaurant_table` | Server-only table create/update wrapper |
+| `/rest/v1/rpc/costtrack_api_delete_restaurant_table` | Server-only table delete wrapper |
+| `/rest/v1/rpc/costtrack_api_mark_table_clean` | Server-only table-cleaning wrapper |
+| `/rest/v1/rpc/costtrack_api_pos_resolve_stale_booking` | Server-only wrapper for the existing atomic stale-booking function |
 
 ## POS access rules
 
-Migration 010 is the current POS security layer. RLS policies are authoritative; listing a REST operation above does not mean every role can perform it.
+Migration 010 defines the POS read/role RLS baseline; migration 067 adds the service-only write gateway. RLS policies remain authoritative for direct reads, and route/database role checks remain authoritative for gateway writes.
 
 | POS data | Administrator / Manager | Receptionist | Inventory Clerk / Chef |
 | --- | --- | --- | --- |
@@ -196,7 +279,7 @@ Migration 010 is the current POS security layer. RLS policies are authoritative;
 | Bill approvals | Read all and decide through RPC | Read own requests; can request but cannot approve | No POS access |
 | Revenue records | Read-only historical archive | No access | No access |
 
-Receptionist bill visibility is enforced twice: RLS filters database reads by `created_by`, and the Cashier UI lists only bills created by the signed-in Receptionist. Billing writes, closing, void requests, and deposit operations remain RPC-controlled.
+Receptionist bill visibility is enforced twice: RLS filters database reads by `created_by`, and the Cashier UI lists only bills created by the signed-in Receptionist. Shift, bill, payment, void-request, approval, and paid-in/paid-out writes now use authenticated Express routes backed by service-role-only wrappers. Reservation-deposit recording/decisions and stale-booking resolution remain in their existing reservation workflows and are not part of migration 067.
 
 The former `create_revenue_draft(text)` and `confirm_revenue(text, jsonb)` functions are not active application APIs. Migration 020 disables legacy revenue writes and preserves existing `revenue_records` as an archive. Phase 4 revenue comes only from bills currently in `Closed` status; voided, open, draft, deposit, estimate, and legacy rows do not contribute.
 
@@ -210,17 +293,17 @@ Run `supabase/020_closed_bill_revenue_reporting.sql` after migration 019, follow
 
 ### Atomic Walk-in billing and Phase C safeguards (migrations 013–016)
 
-`pos_seat_and_open_walkin` is executable by authenticated Administrator, Manager, and Receptionist users. It requires the caller’s own open cashier shift and accepts `p_customer_name`, `p_phone`, `p_email`, `p_reservation_date`, `p_reservation_time`, `p_table_id`, `p_adult_count`, `p_senior_count`, `p_kids_count`, `p_notes`, and `p_idempotency_key`. It validates counts and seating/table constraints, inserts the Seated reservation, calls the existing Phase 3 bill RPC within the same transaction, records the cashier-scoped idempotency key, and returns JSON containing `reservation`, `bill`, `lines`, and `already_created`. A retry with the same cashier/key returns the original result. A failure at any point rolls back the reservation and bill.
+`pos_seat_and_open_walkin` is now called by the authenticated `POST /api/pos/walk-ins` route through its server-only wrapper. It requires the caller’s own open cashier shift and accepts `p_customer_name`, `p_phone`, `p_email`, `p_reservation_date`, `p_reservation_time`, `p_table_id`, `p_adult_count`, `p_senior_count`, `p_kids_count`, `p_notes`, and `p_idempotency_key`. Express validates the request shape and contact/count ranges; PostgreSQL validates current seating hours, table capacity/state, and shift ownership. The existing function inserts the Seated reservation, calls the Phase 3 bill operation in the same transaction, records the cashier-scoped idempotency key, and returns JSON containing `reservation`, `bill`, `lines`, and `already_created`. A retry with the same cashier/key returns the original result. A failure at any point rolls back the reservation and bill. Other reservation and table workflows remain unchanged.
 
 The browser exposes this operation as **Seat and open bill**; **Seat only** remains available. The operation has the existing 15-second timeout behavior, and retries from the same form reuse its key. Payment is still taken after the meal.
 
 #### Create Bill wizard Phase B1
 
-The wizard UI calls only existing POS RPCs: `pos_save_bill_phase3` for party, count, package, and bill preview/save changes; `pos_seat_and_open_walkin` for the New walk-in shortcut; and existing close/approval RPCs remain unchanged for later screens. Party selection uses local seated reservation and POS bill collections; no new read query or migration is required. Server-calculated totals, shift ownership, table/price/rate lookup, and duplicate-open-bill rules are not changed by this flow.
+The wizard UI uses authenticated Express endpoints for bill save, payment close, void requests, and approval decisions. The Walk-in shortcut also uses Express and invokes `pos_seat_and_open_walkin` atomically through its service-only wrapper. Party selection uses local seated reservation and POS bill collections; read queries remain unchanged. Server-calculated totals, shift ownership, table/price/rate lookup, and duplicate-open-bill rules remain in PostgreSQL.
 
 #### Create Bill wizard Phase B2
 
-Screen 3 saves catalog extras, the selected bill discount and reason, optional extra-pax charging, and notes using the existing `pos_save_bill_phase3` adapter and unchanged RPC arguments. Screen 4 reads the saved bill/lines returned by that RPC and requests deposit and balance values from `pos_bill_close_preview`. The UI does not calculate authoritative bill totals. Final cash payment and closure use the existing `pos_close_bill_phase3` adapter with the payment idempotency key; approval, eligible deposit application, final change, and close status remain database-controlled. No new endpoint, RPC, query, migration, or database rule is introduced. After success, the browser updates returned records locally, refreshes related collections separately, and attempts the existing billing statement print.
+Screen 3 saves catalog extras, the selected bill discount and reason, optional extra-pax charging, and notes through `POST /api/pos/bills`; Screen 4 reads the saved bill/lines returned by that endpoint and requests deposit and balance values from the existing read-only `pos_bill_close_preview` RPC. The UI does not calculate authoritative bill totals. Final cash payment and closure use `POST /api/pos/bills/:billId/close` with the payment idempotency key; approval, eligible deposit application, final change, and close status remain database-controlled. Migration 067 adds these API routes and revokes authenticated direct execution of the corresponding write RPCs. After success, the browser updates returned records locally, refreshes related collections separately, and attempts the existing billing statement print.
 
 Migration 013 adds database guards for event packages attached to Walk-ins. A Manager or Administrator must provide a 10–500 character reason when adding or changing the package booking; the actor, reason, package, guest count, and timestamp are written to `pos_walkin_package_overrides`. Migration 056 keeps the legacy tier column nullable for historical audit rows, but new reservations and package bill lines do not require a guest-rate tier. A package bill line for a Walk-in must match its current authorized reservation package and an override audit row. Direct table/RPC attempts by Receptionists cannot bypass this rule. Non-package extras remain available.
 
@@ -238,7 +321,7 @@ Migration 018 restores the narrow past Seated Walk-in completion exception in `e
 
 `pos_list_unresolved_stale_bookings()` is a read-only, role-checked RPC for Administrator, Manager, and Receptionist. It returns past Pending/Confirmed bookings and past Seated bookings without a Closed zero-balance bill, including reservation ID/name/date/time/type/table/guest count/status, bill-status summary, Held-deposit total, age in Manila calendar days, and a `Payable` or `Unresolved` label. A Seated booking with an Open bill is labelled `Payable`; the UI offers the existing cashier flow and does not resolve it.
 
-`pos_resolve_stale_booking(p_reservation_id text, p_outcome text, p_reason text, p_confirm_no_meal boolean, p_deposit_action text, p_deposit_reason text, p_idempotency_key text)` is a Manager/Administrator-only `SECURITY DEFINER` RPC. Outcomes are `close_without_charge`, `no_show`, and `cancel`. Close without charge is limited to past Seated Reservation/Walk-in rows, requires a 10–500 character reason and explicit confirmation that no meal was served or the record is a test/error, and refuses an Open or otherwise unsettled linked bill. It creates no bill, payment, or revenue. No-show/Cancelled is limited to past Pending/Confirmed rows.
+`pos_resolve_stale_booking(p_reservation_id text, p_outcome text, p_reason text, p_confirm_no_meal boolean, p_deposit_action text, p_deposit_reason text, p_idempotency_key text)` is a Manager/Administrator-only `SECURITY DEFINER` database operation. After migration 068, browser roles cannot execute it directly; Express invokes the service-role-only `costtrack_api_pos_resolve_stale_booking` wrapper. Outcomes are `close_without_charge`, `no_show`, and `cancel`. Close without charge is limited to past Seated Reservation/Walk-in rows, requires a 10–500 character reason and explicit confirmation that no meal was served or the record is a test/error, and refuses an Open or otherwise unsettled linked bill. It creates no bill, payment, or revenue. No-show/Cancelled is limited to past Pending/Confirmed rows.
 
 When Held deposits exist, the same request must explicitly choose `refund` or `forfeit`; the action reason is required. Refund is recorded through the existing cash-movement mechanism and requires the Manager's own open shift. Deposit settlement, reservation status, table status, audit record, and idempotency record are atomic. Seated close-without-charge marks a linked table `Needs cleaning`; No-show/Cancelled sets its table to `Available` unless it already needs cleaning, in which case the cleaning state is preserved while the booking is resolved. Each resolution stores the actor, timestamp, reason, outcome, and related bill/deposit/cash-movement IDs in `pos_stale_booking_resolutions`. Repeating a matching idempotency key returns its prior result; reuse with different input is rejected.
 
@@ -337,7 +420,7 @@ The browser and Express API use the Supabase publishable key. A Supabase service
 
 ### What backend does the system use?
 
-The system uses Supabase as a backend-as-a-service and a small Node.js/Express API for public reservation submission. Supabase provides PostgreSQL, REST/RPC APIs, authentication, security policies, Realtime, and Storage. Other ROMS modules still call Supabase directly.
+The system uses Supabase as a backend-as-a-service and a Node.js/Express API for public reservations and selected authenticated inventory operations. Supabase provides PostgreSQL, REST/RPC APIs, authentication, security policies, Realtime, and Storage. Other ROMS modules and remaining inventory reads still call Supabase directly.
 
 ### What type of API is used?
 
@@ -396,7 +479,7 @@ await window.supabaseRecord.notificationReadKeys();
 await window.supabaseRecord.markNotificationsRead(['stock:ING-1']);
 ```
 
-These adapters call `costtrack_notification_read_keys()` and `costtrack_mark_notifications_read(text[])`. PostgreSQL scopes read-state rows to the caller's application role, and only Managers/Administrators may mark POS notification keys. Realtime publishes role-authorized read-state changes so other sessions can refresh their unread badge. Migration and acceptance instructions are in `SUPABASE-SETUP.md`.
+These adapters call the authenticated Express notification endpoints. The API validates key count and shape, applies role checks, and invokes service-role-only wrappers. PostgreSQL verifies that each key still identifies a role-visible system, POS, stock, expiry, reservation, or unresolved-booking notification before changing state; unknown keys are rejected. Only Managers/Administrators may resolve notifications or access POS notification state. Database-triggered business-event generation and Supabase Realtime delivery remain unchanged; role-authorized read-state changes continue to synchronize through the existing realtime subscriptions. Migration and acceptance instructions are in `SUPABASE-SETUP.md`.
 
 ### What is an endpoint?
 
@@ -430,7 +513,7 @@ The normal request flow is:
 ```text
 User action
   -> frontend event handler and data-access method
-  -> Express API for public reservation creation, or Supabase API for other modules
+  -> Express API for migrated writes, or Supabase API for remaining reads/modules
   -> Supabase RPC / REST endpoint
   -> Auth and row-level security checks
   -> PostgreSQL table or function
@@ -457,7 +540,7 @@ They can be demonstrated through the application, Supabase Dashboard API documen
 
 ### What are the system's limitations?
 
-- The custom Express API currently covers reservation creation only; most modules still call Supabase directly.
+- The custom Express API covers selected business writes and administrative actions; most reads and some non-migrated modules still use Supabase directly.
 - Supabase-generated endpoints depend on the database schema and deployed SQL migrations.
 - Direct REST access is still controlled by authentication and row-level security.
 - RPC functions must exist in the Supabase project before their frontend calls can succeed.
@@ -466,7 +549,7 @@ They can be demonstrated through the application, Supabase Dashboard API documen
 
 ### Short answer for a professor
 
-> "Our system uses Supabase as a backend-as-a-service and Node.js with Express for the public reservation API. The Express route validates the request and calls a PostgreSQL RPC in Supabase, where the database enforces the reservation rules. Other modules use Supabase REST/RPC, Auth, and Realtime directly, with database functions, triggers, and row-level security defined in our SQL migrations."
+> "Our system uses Supabase as a backend-as-a-service and Node.js with Express for public reservations and selected inventory APIs. Express validates authenticated inventory operations and calls existing PostgreSQL RPCs, while Supabase continues to enforce database rules, RLS, triggers, Realtime, and storage. Other modules continue to use Supabase REST/RPC, Auth, and Realtime directly."
 
 ## User Management (migration 032)
 
@@ -474,11 +557,11 @@ User Management writes are intentionally not available through direct table DML:
 
 - Authenticated clients can read profiles according to RLS, but cannot insert, update, or delete `profiles`.
 - Authenticated clients cannot insert, update, or delete `user_invites`; only active Administrators can read staff and invitation history.
-- Role changes call `costtrack_update_profile_role(p_user_id, p_new_role, p_reason)`. It requires an active Administrator and a 1–500 character reason. Self-role changes and demotion of the last active Administrator are rejected by PostgreSQL.
+- Role changes use `PATCH /api/admin/users/:id/role`, which invokes the service-role-only `costtrack_api_update_profile_role` wrapper. It requires an active Administrator and a 1–500 character reason. Self-role changes and demotion of the last active Administrator are rejected by PostgreSQL.
 - Account status changes and invite lifecycle writes are performed by the server-side `invite-user` Edge Function using its service-role key. `costtrack_set_profile_account_status` rejects a blank deactivation reason and protects self and the last active Administrator.
 - Role, account-status, and invitation audit tables are append-only. Invitation audit records capture actor, timestamp, target email/name/role, action, and old/new status.
 
-The browser calls `POST /functions/v1/invite-user` with the signed-in user's access token and the project's publishable key. Supported actions:
+The browser sends Administrator actions to `POST /api/admin/user-management`. Express validates the action, authenticates the active Administrator, and invokes `invite-user` with its service-role client plus the original actor token in a server-to-server header. The Edge Function rejects direct browser calls for administrative actions. Invite acceptance remains a direct invitee callback to `POST /functions/v1/invite-user` with the invitee's access token; face-login remains a separate pre-authentication flow. Supported administrative actions:
 
 | Action | Request fields | Result |
 | --- | --- | --- |
@@ -488,6 +571,9 @@ The browser calls `POST /functions/v1/invite-user` with the signed-in user's acc
 | `accept` | No fields beyond `action` | Records acceptance after the signed-in invitee's email is confirmed. |
 | `deactivate` | `user_id`, required `reason` | Blocks Auth sign-in and active-role RLS access; records the reason. |
 | `reactivate` | `user_id`, optional `reason` | Restores Auth sign-in and Active status. |
+| `create_account` | `email`, `full_name`, `role`, `password`, verified record | Creates an active staff account only after verified onboarding checks. |
+| `remove_user` | `user_id` | Removes an eligible account through the guarded lifecycle workflow. |
+| `check_face` | 128-value face descriptor | Checks for a duplicate face registration during Administrator onboarding. |
 
 Failures return HTTP status plus a structured JSON body; `error` and `message` contain the same user-displayable text:
 
@@ -502,7 +588,7 @@ Failures return HTTP status plus a structured JSON body; `error` and `message` c
 
 Relevant codes include `invalid_email`, `already_registered`, `pending_invitation_exists`, `not_administrator`, `reason_required`, `rate_limited`, and `server_error`. A duplicate invite returns `pending_invitation_exists`; the UI can offer the Resend action for that invitation. Supabase Auth `422` and `429` responses are mapped to already-registered and rate-limited errors respectively. The server logs a request ID and operation/error code, not the service key.
 
-The Edge Function sends invitation mail through the project's Supabase Auth SMTP configuration. Configure production SMTP in the Supabase Dashboard and deploy the function after applying migration 032. `SUPABASE_SERVICE_ROLE_KEY` must remain a server-managed Edge Function secret and must never be included in browser code.
+The Edge Function sends invitation mail through the project's Supabase Auth SMTP configuration. Configure production SMTP in the Supabase Dashboard and deploy the updated function after applying migration 069. `SUPABASE_SERVICE_ROLE_KEY` must remain server-managed by Express and the Edge Function and must never be included in browser code.
 
 The Administrator User Management page has a two-card landing view and a Staff / Invitations workspace. The cards show the latest active-staff and pending-invitation counts. Staff can be searched and filtered by role and status; the current account and last active Administrator are labelled Protected. Role and account-status changes require a reason and a styled confirmation before calling the RPC or Edge Function. Deactivation blocks sign-in and CostTrack API access; reactivation restores access.
 
@@ -512,6 +598,6 @@ The invitation form validates name, email, and role before sending. It warns whe
 
 Apply [`041_verification_records.sql`](../supabase/041_verification_records.sql) after migration 040 and deploy the updated `invite-user` Edge Function. An onboarding invite may include a `verification_record` payload containing the applicant name, ID type, a last-four-only masked ID, whitelisted OCR summary fields, local face-match result/heuristic score, any explicit override reason, and private image paths. The Edge Function derives the actor, role, invitation, and Auth profile IDs server-side. The `costtrack_create_verification_record` SECURITY DEFINER RPC inserts the Pending profile and its verification record in one PostgreSQL transaction; direct table writes are denied and Administrator reads are RLS protected. Corrections are new records linked by `supersedes_id`; existing records cannot be updated or deleted.
 
-The `verification-evidence` Storage bucket is private and Administrator-only for reads/writes. It stores ID/selfie objects, while the database stores paths only. `retention_until` defaults to 90 days after the record is written; automatic deletion is future work and no scheduler is configured. No onboarding consent capture exists yet, so current records store `consent_given = false` and `consent_at = null`. Face scores are local heuristic similarity indicators, not calibrated probabilities.
+The `verification-evidence` Storage bucket is private and Administrator-only for reads. After migration 069, evidence uploads/removals use the Express API and Storage RLS denies browser writes; the server validates actor-owned paths, file size, MIME type, and image signatures. The database stores paths only. `retention_until` defaults to 90 days after the record is written; automatic deletion is future work and no scheduler is configured. Face scores are local heuristic similarity indicators, not calibrated probabilities.
 
 Supabase Auth user creation and invitation email are external to PostgreSQL. If the record/profile RPC fails, the Edge Function attempts to delete the Auth user, cancel the invitation, and remove uploaded evidence; this is compensating cleanup, not a distributed transaction. An onboarding record failure returns an explicit error and does not leave a profile created by the RPC. The Administrator User Management workspace adds a read-only Verification Records tab with applicant-name search and a detail timeline. Run [`041_verification_records_acceptance.sql`](../supabase/041_verification_records_acceptance.sql) after provisioning its documented temporary Auth-only test user; it ends with `ROLLBACK`. Rollback is intentionally non-destructive: deploy the previous Edge Function first, then run [`041_verification_records_rollback.sql`](../supabase/041_verification_records_rollback.sql); audit rows and the private bucket remain.

@@ -131,7 +131,10 @@ test('reservation endpoint rejects malformed requests without calling Supabase',
   await withServer(app, async baseUrl => {
     const response = await postReservation(baseUrl, { ...validPayload, adults: 'two' });
     assert.equal(response.status, 400);
-    assert.match((await response.json()).error, /guest count/i);
+    const body = await response.json();
+    assert.equal(body.success, false);
+    assert.equal(body.code, 'VALIDATION_ERROR');
+    assert.match(body.error, /guest count/i);
   });
 
   assert.equal(rpcCalled, false);
@@ -158,7 +161,11 @@ test('reservation endpoint rejects Turnstile failures before calling Supabase', 
   await withServer(app, async baseUrl => {
     const response = await postReservation(baseUrl, validPayload);
     assert.equal(response.status, 403);
-    assert.deepEqual(await response.json(), { error: 'Captcha verification failed.' });
+    assert.deepEqual(await response.json(), {
+      success: false,
+      code: 'TURNSTILE_VERIFICATION_FAILED',
+      error: 'Captcha verification failed.'
+    });
   });
 
   assert.equal(rpcCalled, false);
@@ -247,6 +254,8 @@ test('reservation endpoint fails closed when Turnstile is not configured', async
     const response = await postReservation(baseUrl, validPayload);
     assert.equal(response.status, 503);
     assert.deepEqual(await response.json(), {
+      success: false,
+      code: 'TURNSTILE_VERIFICATION_FAILED',
       error: 'Turnstile verification is not configured.'
     });
   });
@@ -315,7 +324,11 @@ test('reservation endpoint returns database validation errors to the form', asyn
   await withServer(app, async baseUrl => {
     const response = await postReservation(baseUrl, validPayload);
     assert.equal(response.status, 422);
-    assert.deepEqual(await response.json(), { error: 'A valid phone number is required' });
+    assert.deepEqual(await response.json(), {
+      success: false,
+      code: 'VALIDATION_ERROR',
+      error: 'A valid phone number is required'
+    });
   });
 });
 
@@ -332,6 +345,8 @@ test('reservation endpoint hides unexpected Supabase errors', async () => {
     const response = await postReservation(baseUrl, validPayload);
     assert.equal(response.status, 502);
     assert.deepEqual(await response.json(), {
+      success: false,
+      code: 'UPSTREAM_SERVICE_ERROR',
       error: 'The reservation service is temporarily unavailable. Please try again.'
     });
   });
@@ -416,7 +431,11 @@ test('turnstile endpoint refuses verification when the secret is not configured'
       body: JSON.stringify({ token: 'test-token' })
     });
     assert.equal(response.status, 503);
-    assert.deepEqual(await response.json(), { error: 'Turnstile verification is not configured.' });
+    assert.deepEqual(await response.json(), {
+      success: false,
+      code: 'TURNSTILE_VERIFICATION_FAILED',
+      error: 'Turnstile verification is not configured.'
+    });
   });
 });
 
@@ -452,11 +471,62 @@ test('turnstile endpoint rate-limits requests before verifying tokens', async ()
     });
     assert.equal(response.status, 429);
     assert.deepEqual(await response.json(), {
+      success: false,
+      code: 'RATE_LIMIT_EXCEEDED',
       error: 'Too many Turnstile verification requests. Please try again later.'
     });
   });
 
   assert.equal(verificationCalls, 10);
+});
+
+test('malformed JSON receives the standardized API error response', async () => {
+  const app = createTestApp({
+    reservationClientFactory: () => ({
+      async rpc() {
+        throw new Error('Malformed JSON must not reach Supabase.');
+      }
+    })
+  });
+
+  await withServer(app, async baseUrl => {
+    const response = await fetch(`${baseUrl}/api/reservations`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{"name":'
+    });
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), {
+      success: false,
+      code: 'MALFORMED_JSON',
+      error: 'Request body must be valid JSON.'
+    });
+  });
+
+});
+
+test('oversized JSON receives a standardized request-size error', async () => {
+  const app = createTestApp({
+    reservationClientFactory: () => ({
+      async rpc() {
+        throw new Error('Oversized JSON must not reach Supabase.');
+      }
+    })
+  });
+
+  await withServer(app, async baseUrl => {
+    const response = await fetch(`${baseUrl}/api/reservations`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ value: 'x'.repeat(17 * 1024) })
+    });
+    assert.equal(response.status, 413);
+    assert.deepEqual(await response.json(), {
+      success: false,
+      code: 'REQUEST_TOO_LARGE',
+      error: 'The request body is too large.'
+    });
+  });
 });
 
 test('realtime helper broadcasts only safe payload fields to authorized role rooms', () => {
