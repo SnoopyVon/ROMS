@@ -389,7 +389,9 @@ ROMS also uses a custom Socket.IO server for transient change signals. It does n
 | POS events (`pos-updated`, `shift-opened`, `shift-closed`, `deposit-recorded`, and bill events) | `staff:administrator`, `staff:manager`, `staff:cashier` |
 | `notification-created` | Only role rooms in the persisted notification's `target_roles` or `target_role` |
 
-Socket.IO authenticates the Supabase access token and checks for an Active profile before assigning rooms. A Receptionist is assigned to both `staff:receptionist` and `staff:cashier`; ROMS does not have a separate Cashier account role. Clients cannot request room membership. `notification-created` requires a persisted notification ID, and the server verifies the row and its target roles before delivery. Events contain metadata only and prompt the frontend to reload data from Supabase.
+Socket.IO authenticates the Supabase access token and checks for an Active profile before assigning rooms. Existing connections are revalidated every 60 seconds; a changed role, inactive profile, or failed revalidation disconnects the socket. When the client observes a profile role change, it reconnects with its current Supabase session. A Receptionist is assigned to both `staff:receptionist` and `staff:cashier`; ROMS does not have a separate Cashier account role. Clients cannot request room membership. Client event payloads are capped at 16 KB, rate-limited per socket, and reduced to approved identifiers. `notification-created` requires a persisted notification ID, and the server verifies the row and its target roles before delivery. Events contain metadata only and prompt the frontend to reload data from Supabase.
+
+Migration `079_realtime_subscription_publication.sql` adds the POS billing and pricing tables used by the frontend subscriptions to `supabase_realtime`. It does not change grants or RLS policies; those remain the access boundary. Run `079_realtime_subscription_publication_acceptance.sql` after applying the migration to check publication membership, RLS, authenticated `SELECT`, and policy presence.
 
 ## Security and backend responsibilities
 

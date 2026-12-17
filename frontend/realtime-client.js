@@ -65,6 +65,16 @@
     socket = null;
   }
 
+  function refreshAuthentication() {
+    root.supabaseClient.auth.getSession().then(({ data, error }) => {
+      if (error) throw error;
+      connect(data.session);
+    }).catch(error => {
+      disconnect();
+      console.error('Socket.IO authentication could not be refreshed.', error);
+    });
+  }
+
   function publishChange(event, eventType = 'changed', entityId, notificationId) {
     if (!socket) return false;
     const payload = { event, eventType };
@@ -78,7 +88,7 @@
     return true;
   }
 
-  root.romsRealtime = { publishChange };
+  root.romsRealtime = { publishChange, refreshAuthentication };
   root.supabaseClient.auth.getSession().then(({ data }) => connect(data.session));
   root.supabaseClient.auth.onAuthStateChange((event, session) => {
     if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') connect(session);

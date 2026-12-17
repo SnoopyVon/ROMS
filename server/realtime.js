@@ -1,4 +1,5 @@
 const { Server } = require('socket.io');
+const { createClient } = require('@supabase/supabase-js');
 const { createSupabaseStaffAuthenticator } = require('./authentication');
 
 const ROLE_ROOMS = Object.freeze({
@@ -92,6 +93,7 @@ const EVENT_TYPES = new Set([
 ]);
 const PUBLISH_WINDOW_MS = 10000;
 const MAX_PUBLISHES_PER_WINDOW = 30;
+const AUTH_REVALIDATION_INTERVAL_MS = 60000;
 
 function normalizeOrigins(value) {
   return (value || [])
@@ -132,10 +134,14 @@ function sanitizeEventPayload(event, payload = {}) {
   return sanitized;
 }
 
-function createSupabaseBusinessEventVerifier(supabaseUrl, supabasePublishableKey) {
+function createSupabaseBusinessEventVerifier(
+  supabaseUrl,
+  supabasePublishableKey,
+  createClientImpl = createClient
+) {
   return async (token, event, notificationId) => {
     if (!supabaseUrl || !supabasePublishableKey || !BUSINESS_EVENT_NAMES.has(event)) return false;
-    const client = createClient(supabaseUrl, supabasePublishableKey, {
+    const client = createClientImpl(supabaseUrl, supabasePublishableKey, {
       auth: {
         autoRefreshToken: false,
         persistSession: false,
@@ -161,10 +167,14 @@ function createSupabaseBusinessEventVerifier(supabaseUrl, supabasePublishableKey
   };
 }
 
-function createSupabaseNotificationVerifier(supabaseUrl, supabasePublishableKey) {
+function createSupabaseNotificationVerifier(
+  supabaseUrl,
+  supabasePublishableKey,
+  createClientImpl = createClient
+) {
   return async (token, notificationId) => {
     if (!supabaseUrl || !supabasePublishableKey) return null;
-    const client = createClient(supabaseUrl, supabasePublishableKey, {
+    const client = createClientImpl(supabaseUrl, supabasePublishableKey, {
       auth: {
         autoRefreshToken: false,
         persistSession: false,
@@ -207,7 +217,8 @@ function createRealtimeServer(httpServer, {
   allowedOrigins = normalizeOrigins((process.env.FRONTEND_ORIGINS || '').split(',')),
   authenticateStaff,
   verifyBusinessEvent,
-  verifyNotification
+  verifyNotification,
+  authRevalidationIntervalMs = AUTH_REVALIDATION_INTERVAL_MS
 } = {}) {
   const authenticate = authenticateStaff
     || (supabaseUrl && supabasePublishableKey
@@ -222,6 +233,7 @@ function createRealtimeServer(httpServer, {
     || createSupabaseNotificationVerifier(supabaseUrl, supabasePublishableKey);
 
   const io = new Server(httpServer, {
+    maxHttpBufferSize: 16 * 1024,
     cors: {
       origin(origin, callback) {
         callback(null, !origin || allowedOrigins.includes(origin));
@@ -256,6 +268,28 @@ function createRealtimeServer(httpServer, {
   });
 
   io.on('connection', socket => {
+    let revalidationInProgress = false;
+    const revalidationTimer = setInterval(async () => {
+      if (revalidationInProgress || !socket.connected) return;
+      revalidationInProgress = true;
+      try {
+        const staff = await authenticate(socket.handshake.auth?.token);
+        if (!staff
+          || staff.userId !== socket.data.userId
+          || staff.role !== socket.data.role
+          || !ROLE_ROOMS[staff.role]) {
+          socket.disconnect(true);
+        }
+      } catch (error) {
+        console.error('Realtime session revalidation failed.', error?.name || 'unknown_error');
+        socket.disconnect(true);
+      } finally {
+        revalidationInProgress = false;
+      }
+    }, authRevalidationIntervalMs);
+    revalidationTimer.unref?.();
+    socket.once('disconnect', () => clearInterval(revalidationTimer));
+
     socket.on('join-room', (_room, callback) => {
       acknowledge(callback, { ok: false, error: 'Room membership is assigned by the server.' });
     });
@@ -296,7 +330,7 @@ function createRealtimeServer(httpServer, {
             return;
           }
         } catch (error) {
-          console.error('Business event verification failed.', error);
+          console.error('Business event verification failed.', error?.name || 'unknown_error');
           acknowledge(callback, { ok: false, error: 'The business event could not be verified.' });
           return;
         }
@@ -314,7 +348,7 @@ function createRealtimeServer(httpServer, {
             return;
           }
         } catch (error) {
-          console.error('Notification verification failed.', error);
+          console.error('Notification verification failed.', error?.name || 'unknown_error');
           acknowledge(callback, { ok: false, error: 'The notification could not be verified.' });
           return;
         }
@@ -364,6 +398,7 @@ module.exports = {
   broadcastRealtimeEvent,
   BUSINESS_EVENT_ROLES,
   createRealtimeServer,
+  createSupabaseBusinessEventVerifier,
   createSupabaseNotificationVerifier,
   EVENT_ROOMS,
   ROLE_ROOMS,

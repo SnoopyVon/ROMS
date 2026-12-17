@@ -1150,6 +1150,7 @@ async function applyRealtimeSubscriptions(key, tables) {
             state.user = { ...state.user, role: updatedRole };
             state.role = updatedRole;
             render();
+            window.romsRealtime?.refreshAuthentication?.();
           }
         }
       );

@@ -158,10 +158,12 @@ Successful PostgreSQL business transaction
 - Keep RLS enabled and use narrow PostgreSQL RPC permissions.
 - Treat Socket.IO events as untrusted refresh signals.
 - Authenticate Socket.IO with a valid Supabase session and require an Active staff profile.
+- Revalidate connected Socket.IO sessions every 60 seconds and disconnect sessions whose account is inactive, whose role changed, or whose auth check fails. The frontend reconnects when it observes a profile role change.
 - Assign role rooms only on the server after authentication; there is no client-controlled room join.
 - Verify each business-event notification against Supabase before forwarding; require the stored event type and target-role list to match the server routing policy.
-- Authorize event delivery by role room and rate-limit client publications.
+- Authorize event delivery by role room, cap Socket.IO messages at 16 KB, and rate-limit client publications.
 - Never include quantities, financial values, guest details, or full business records in Socket.IO payloads.
+- Keep subscribed tables in the Supabase Realtime publication. Migration `079_realtime_subscription_publication.sql` adds the POS bill-detail and pricing tables missed by earlier publication migrations; its acceptance query checks publication membership alongside RLS and authenticated read access.
 
 ## Defense Explanation
 

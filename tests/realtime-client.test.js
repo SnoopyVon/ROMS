@@ -91,6 +91,44 @@ test('Socket.IO connects only to the configured backend URL', async () => {
   assert.equal(connections[0].options.auth.token, 'test-access-token');
 });
 
+test('Socket.IO can reconnect with the current Supabase session on a role change', async () => {
+  const connections = [];
+  let disconnectCount = 0;
+  const window = {
+    ROMS_API_BASE_URL: 'https://api.roms.example',
+    location: { origin: 'https://roms.example' },
+    io(url, options) {
+      const socket = {
+        on() {},
+        disconnect() { disconnectCount += 1; }
+      };
+      connections.push({ url, options, socket });
+      return socket;
+    },
+    supabaseClient: {
+      auth: {
+        getSession: () => Promise.resolve({
+          data: { session: { access_token: 'current-access-token' } }
+        }),
+        onAuthStateChange() {}
+      }
+    },
+    dispatchEvent() {}
+  };
+
+  vm.runInNewContext(realtimeClientSource, {
+    window,
+    console: { error() {}, warn() {} }
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  window.romsRealtime.refreshAuthentication();
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.equal(connections.length, 2);
+  assert.equal(disconnectCount, 1);
+  assert.equal(connections[1].options.auth.token, 'current-access-token');
+});
+
 test('Socket.IO does not connect to the frontend origin when backend configuration is missing', async () => {
   let connectionAttempted = false;
   let configurationError;
