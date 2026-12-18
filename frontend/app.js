@@ -4120,7 +4120,7 @@ function chargeCatalogPage() {
     return `<article class="pricing-package-card${available ? '' : ' is-inactive'}">
       <div class="pricing-package-top"><span class="pricing-status ${available ? 'is-active' : 'is-inactive'}">${available ? 'Active' : 'Inactive'}</span><span class="pricing-meal-period">${esc(item.defaultMealPeriod || 'All Day')}</span></div>
       <h3>${esc(packageName(item))}</h3>
-      <div class="pricing-package-price">${money(item.basePrice || 0)}<span>per guest</span></div>
+      <div class="pricing-package-price"><strong>${money(item.basePrice || 0)}</strong><span>per guest</span></div>
       <div class="pricing-package-availability"><span>Availability</span><strong>${available ? 'Available for bookings' : 'Not offered to staff'}</strong></div>
       ${isAdministrator ? `<button type="button" class="ghost-btn compact-btn pricing-package-edit" data-action="edit-package-tier" data-id="${esc(item.id)}">Edit rate</button>` : ''}
     </article>`;

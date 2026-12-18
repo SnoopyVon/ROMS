@@ -2533,6 +2533,8 @@ button.is-loading:before{content:'';display:inline-block;width:12px;height:12px;
 
 .pricing-package-card {
   min-width: 0;
+  height: 100%;
+  box-sizing: border-box;
   padding: 16px;
   border: 1px solid #e8e0d4;
   border-radius: 12px;
@@ -2610,6 +2612,11 @@ button.is-loading:before{content:'';display:inline-block;width:12px;height:12px;
   gap: 8px;
 }
 
+.pricing-package-top {
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
 .pricing-status {
   display: inline-flex;
   align-items: center;
@@ -2647,14 +2654,25 @@ button.is-loading:before{content:'';display:inline-block;width:12px;height:12px;
 .pricing-package-card h3 {
   margin: 17px 0 5px;
   font: 700 15px 'Plus Jakarta Sans', sans-serif;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
 }
 
 .pricing-package-price {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   gap: 6px;
   color: var(--accent);
   font: 800 22px 'Plus Jakarta Sans', sans-serif;
+  overflow-wrap: anywhere;
+}
+
+.pricing-package-price strong {
+  min-width: 0;
+  max-width: 100%;
+  font: inherit;
+  overflow-wrap: anywhere;
 }
 
 .pricing-package-price span {
@@ -2667,6 +2685,7 @@ button.is-loading:before{content:'';display:inline-block;width:12px;height:12px;
   padding-top: 12px;
   border-top: 1px solid #f0ece5;
   font-size: 10px;
+  flex-wrap: wrap;
 }
 
 .pricing-package-availability span {
@@ -2674,8 +2693,10 @@ button.is-loading:before{content:'';display:inline-block;width:12px;height:12px;
 }
 
 .pricing-package-availability strong {
+  max-width: 60%;
   color: var(--success-text);
   font-size: 10px;
+  overflow-wrap: anywhere;
   text-align: right;
 }
 
