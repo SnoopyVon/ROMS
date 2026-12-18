@@ -46,12 +46,12 @@ let lastSavedAt = null;
 const recentLocalChanges = new Set();
 const realtimeDashboardComponents = Object.freeze({
   inventory: [
-    'metrics', 'inventory-alerts', 'inventory-health', 'inventory-expiry',
-    'inventory-activity', 'inventory-value'
+    'metrics', 'inventory-alerts', 'inventory-health', 'inventory-value',
+    'business-insights', 'kitchen-ingredient-alerts'
   ],
-  reservations: ['metrics', 'front-of-house', 'reservation-summary'],
-  pos: ['metrics', 'front-of-house', 'reservation-summary'],
-  production: ['metrics']
+  reservations: ['metrics', 'reservation-summary', 'business-insights'],
+  pos: ['metrics', 'reservation-summary', 'business-insights', 'approval-alert'],
+  production: ['metrics', 'business-insights', 'kitchen-activity', 'production-board-error']
 });
 const collectionState = Object.fromEntries(KEYS.map(key => [key, []]));
 state.ingredientStatus = 'All';
@@ -801,28 +801,7 @@ async function refreshSavedCollections(collections, { renderUI = true, liveCompo
 function refreshLiveDashboardComponents(components) {
   updateLiveNavigationBadges();
   if (state.view !== 'dashboard' || !components.length) return;
-  const template = document.createElement('template');
-  template.innerHTML = roleDashboard();
-  components.forEach(component => {
-    const current = document.querySelector(`#app [data-live-dashboard="${component}"]`);
-    const next = template.content.querySelector(`[data-live-dashboard="${component}"]`);
-    if (component === 'revenue-error') {
-      if (current && !next) current.remove();
-      else if (!current && next) {
-        const replacement = next.cloneNode(true);
-        document.querySelector('#app [data-live-dashboard="metrics"]')?.before(replacement);
-        normaliseRenderedStatuses(replacement);
-      }
-      return;
-    }
-    if (!current || !next) return;
-    const replacement = next.cloneNode(true);
-    current.replaceWith(replacement);
-    normaliseRenderedStatuses(replacement);
-  });
-  if (components.includes('metrics') && canAccessRevenue() && !revenueDashboardData && !revenueDashboardLoading) {
-    void loadRevenueDashboard(false, { renderUI: false });
-  }
+  render();
 }
 function updateLiveNavigationBadges() {
   const counts = {
@@ -2369,22 +2348,15 @@ function inventoryMovementPeriods(businessDate) {
     })()
   };
 }
-function inventoryTrendMarkup(current, previous, label) {
-  const difference = current - previous;
-  const direction = difference > 0 ? 'up' : difference < 0 ? 'down' : 'steady';
-  const arrow = direction === 'up' ? '↑' : direction === 'down' ? '↓' : '→';
-  const trendValue = label === 'movements'
-    ? `${current} stock movements vs ${previous} last week`
-    : `${money(Math.abs(difference))} net stock-movement value vs last week`;
-  return `<span class="inventory-trend inventory-trend-${direction}"><span aria-hidden="true">${arrow}</span> ${trendValue}</span>`;
-}
 function inventoryActivityDateLabel(value) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value || '')) return 'Date unavailable';
   return new Intl.DateTimeFormat('en-PH', { month: 'short', day: 'numeric' })
     .format(new Date(`${value}T12:00:00`));
 }
 function roleDashboard() {
-  const ingredients = all('ingredients').filter(item => item.isActive !== false);
+  const allIngredients = all('ingredients');
+  const ingredients = allIngredients.filter(item => item.isActive !== false);
+  const inactiveIngredients = allIngredients.filter(item => item.isActive === false);
   const out = ingredients.filter(item => stockStatus(item) === 'Out of Stock').length;
   const low = ingredients.filter(item => stockStatus(item) === 'Low Stock').length;
   const healthy = ingredients.filter(item => stockStatus(item) === 'Healthy').length;
@@ -2393,53 +2365,34 @@ function roleDashboard() {
   const canSeeRecipeCosts = ['Administrator', 'Manager'].includes(state.role);
   const businessDate = manilaBusinessToday();
   const todayDate = businessDate;
-  const movementPeriods = inventoryMovementPeriods(businessDate);
-  const inventoryMovementValueTrend = inventoryTrendMarkup(movementPeriods.value.current, movementPeriods.value.previous, 'value');
   const inventoryRoles = ['Administrator', 'Manager', 'Inventory Clerk'].includes(state.role);
   const ingredientById = new Map(ingredients.map(item => [String(item.id), item]));
-  const batchesByIngredient = new Map();
-  all('inventoryBatches').forEach(batch => {
-    const productId = String(batch.productId);
-    const productBatches = batchesByIngredient.get(productId) || [];
-    productBatches.push(batch);
-    batchesByIngredient.set(productId, productBatches);
-  });
-  const nearestExpiryByIngredient = new Map();
-  ingredients.forEach(item => {
-    const productBatches = batchesByIngredient.get(String(item.id)) || [];
-    if (!productBatches.length) return;
-    const snapshot = inventoryBatchVisibility(productBatches, businessDate);
-    if (snapshot.nearestExpiry) nearestExpiryByIngredient.set(String(item.id), snapshot.nearestExpiry);
-  });
-  const expiringBatches = all('inventoryBatches')
-    .map(batch => ({
-      batch,
-      product: ingredientById.get(String(batch.productId)),
-      expiry: window.CostTrackLogic.batchStatus(batch, businessDate, 7)
-    }))
-    .filter(item => item.product && item.expiry.daysUntilExpiry != null
-      && item.expiry.daysUntilExpiry >= 0
-      && item.expiry.daysUntilExpiry <= 7
-      && item.expiry.status !== 'Expired')
-    .sort((left, right) => left.expiry.daysUntilExpiry - right.expiry.daysUntilExpiry);
-  const earliestExpiryByIngredient = new Map();
-  expiringBatches.forEach(item => {
-    const productId = String(item.product.id);
-    if (!earliestExpiryByIngredient.has(productId)) earliestExpiryByIngredient.set(productId, item);
-  });
-  const expiringIngredients = [...earliestExpiryByIngredient.values()];
-  const expiringTodayCount = new Set(expiringIngredients
-    .filter(item => item.expiry.daysUntilExpiry === 0)
-    .map(item => String(item.product.id))).size;
-  const expiringThreeDayCount = new Set(expiringIngredients
-    .filter(item => item.expiry.daysUntilExpiry <= 3)
-    .map(item => String(item.product.id))).size;
-  const expiringSevenDayCount = expiringIngredients.length;
+  const expiringSevenDayCount = new Set(all('inventoryBatches')
+    .filter(batch => {
+      if (!ingredientById.has(String(batch.productId))) return false;
+      const { daysUntilExpiry, status } = window.CostTrackLogic.batchStatus(batch, businessDate, 7);
+      return daysUntilExpiry != null && daysUntilExpiry >= 0 && daysUntilExpiry <= 7 && status !== 'Expired';
+    })
+    .map(batch => String(batch.productId))).size;
   const expiredBatchCount = all('inventoryBatches').filter(batch =>
-    window.CostTrackLogic.batchStatus(batch, businessDate, 7).status === 'Expired'
+    ingredientById.has(String(batch.productId))
+    && window.CostTrackLogic.batchStatus(batch, businessDate, 7).status === 'Expired'
   ).length;
   const productionToday = all('productionLogs').filter(item => item.date === todayDate).length;
   const wasteToday = all('wasteLogs').filter(item => item.date === todayDate).length;
+  const [rangeStart, rangeEnd] = dateRangeBounds();
+  const selectedPeriodWaste = all('wasteLogs').filter(item =>
+    item.date >= rangeStart && item.date <= rangeEnd
+  );
+  const selectedPeriodPreparedWaste = all('preparedFoodWasteLogs').filter(item =>
+    item.date >= rangeStart && item.date <= rangeEnd
+  );
+  const selectedPeriodProduction = all('productionLogs').filter(item =>
+    item.date >= rangeStart && item.date <= rangeEnd
+  );
+  const selectedPeriodInventoryMovements = all('inventoryTransactions').filter(item =>
+    item.date >= rangeStart && item.date <= rangeEnd
+  );
   const roleCopy = {
     Administrator: ['Overview', 'Here’s what is happening across Isobel today.'],
     Manager: ['Operational summary', 'Monitor cost, stock health, waste, and variance.'],
@@ -2449,10 +2402,15 @@ function roleDashboard() {
   };
   const [eyebrow, subtitle] = roleCopy[state.role];
   const reservations = all('reservations');
+  const pendingBillApprovals = ['Administrator', 'Manager'].includes(state.role)
+    ? all('billApprovals').filter(item => item.status === 'Pending' && item.requestedBy !== state.user?.id)
+    : [];
+  const selectedPeriodReservations = reservations.filter(item =>
+    item.date >= rangeStart && item.date <= rangeEnd
+  );
   const pendingReservations = reservations.filter(item =>
     item.status === 'Pending' && (!item.date || item.date >= businessDate)
   );
-  const checkedInReservations = reservations.filter(item => item.status === 'Seated').length;
   const todayReservations = reservations.filter(item => item.date === todayDate);
   const todayWalkIns = todayReservations.filter(item => item.type === 'Walk-in').length;
   const seatedCovers = todayReservations.filter(item => item.status === 'Seated').reduce((sum, item) => sum + Number(item.actualCovers || item.guests || 0), 0);
@@ -2475,6 +2433,10 @@ function roleDashboard() {
     ['Pending', 'Confirmed'].includes(item.status) && !item.table
   ).length;
   const arrivingSoon = todayReservations.filter(isArrivingSoon).length;
+  const availableTableCount = all('restaurantTables').filter(table =>
+    table.status !== 'Needs cleaning'
+    && ['Available', 'Reserved Later'].includes(liveTableAvailability(table, todayDate, reservations).status)
+  ).length;
   const prioritizedReservations = todayReservations.slice().sort((left, right) => {
     const priority = item => item.status === 'Pending' ? 0
       : !item.table && item.status === 'Confirmed' ? 1
@@ -2491,17 +2453,49 @@ function roleDashboard() {
   }).format(now);
   const revenueData = revenueDashboardData || {};
   const revenueLoadingLabel = revenueDashboardError ? 'Unavailable' : revenueDashboardLoading || !revenueDashboardData ? 'Loading…' : null;
-  const revenueDashboardCards = [
-    metric("Today's Revenue", revenueLoadingLabel || money(revenueData.today_revenue), shellIcon('peso'), 'green-icon', revenueDashboardError ? 'Unable to load POS report' : 'Closed POS bills · Manila business date'),
+  const adminFinancialCards = [
+    metric("Today's Revenue", revenueLoadingLabel || money(Number(revenueData.today_revenue || 0) + Number(revenueData.discount_total || 0)), shellIcon('peso'), 'green-icon', revenueDashboardError ? 'Unable to load POS report' : 'Before discounts · closed POS bills'),
+    metric('Net Revenue', revenueLoadingLabel || money(revenueData.today_revenue), shellIcon('trend-up'), 'green-icon', revenueDashboardError ? 'Unable to load POS report' : 'After discounts · closed POS bills'),
+    metric('Average Check', revenueLoadingLabel || money(revenueData.average_check), shellIcon('trend-up'), 'green-icon', 'Net revenue per closed bill'),
     metric('Closed Bills', revenueLoadingLabel || Number(revenueData.closed_bill_count || 0).toLocaleString(), shellIcon('bill-list'), 'purple-icon', 'Counted once by closed bill'),
     metric('Customers Served', revenueLoadingLabel || Number(revenueData.customers_served || 0).toLocaleString(), shellIcon('person'), 'purple-icon', 'Actual bill head counts'),
-    metric('Average Check', revenueLoadingLabel || money(revenueData.average_check), shellIcon('trend-up'), 'green-icon', 'Net revenue per closed bill'),
     metric('Discount Total', revenueLoadingLabel || money(revenueData.discount_total), shellIcon('minus'), 'orange-icon', 'Closed bills only'),
-    metric('Voided Bills', revenueLoadingLabel || Number(revenueData.voided_bill_count || 0).toLocaleString(), shellIcon('alert'), 'red-icon', `${money(revenueData.voided_bill_amount)} reversed sales`),
+    metric('Voided Bills', revenueLoadingLabel || Number(revenueData.voided_bill_count || 0).toLocaleString(), shellIcon('alert'), 'red-icon', 'Voided on the Manila business date'),
     metric('Voided Bill Amount', revenueLoadingLabel || money(revenueData.voided_bill_amount), shellIcon('peso'), 'red-icon', 'Shown separately · excluded from revenue')
   ];
+  const todayProductionCost = productionCost(todayDate);
+  const todayWasteCost = wasteCost(todayDate);
+  const foodCostValue = revenueLoadingLabel
+    ? revenueLoadingLabel
+    : Number(revenueData.today_revenue) > 0
+      ? `${(todayProductionCost / Number(revenueData.today_revenue) * 100).toFixed(1)}%`
+      : '—';
+  const adminFoodCostKpi = productionToday && !revenueDashboardError
+    ? `<div class="admin-food-cost-kpi"><span>Food Cost %</span><strong>${esc(foodCostValue)}</strong></div>`
+    : '';
+  const adminInventoryCards = [
+    metric('Inventory Value', money(inventoryValue()), shellIcon('peso'), 'green-icon', 'On-hand stock × latest unit cost'),
+    metric('Logged Production Cost', money(todayProductionCost), shellIcon('chef-hat'), 'purple-icon', `${productionToday} production records today`),
+    metric('Waste Cost Today', money(todayWasteCost), shellIcon('trash'), 'red-icon', `${wasteToday} logged waste entries`),
+    metric('Total Inventory Items', ingredients.length.toLocaleString(), shellIcon('package'), 'purple-icon', 'Active inventory records')
+  ];
+  const managerInventoryKpiSection = state.role === 'Manager'
+    ? `<section class="admin-dashboard-section" aria-labelledby="manager-inventory-title"><div class="admin-inventory-refresh" data-live-dashboard="inventory-value"><div class="admin-dashboard-section-heading"><h2 class="admin-dashboard-section-title" id="manager-inventory-title">Inventory Overview</h2>${adminFoodCostKpi}</div><div class="admin-inventory-grid">${adminInventoryCards.join('')}</div></div></section>`
+    : '';
+  const inventoryHealthSummary = `<section class="panel inventory-health-summary-card" data-live-dashboard="inventory-health" aria-labelledby="inventory-health-summary-title"><div class="panel-header"><div><div class="panel-title" id="inventory-health-summary-title">Inventory Health</div><div class="panel-subtitle">Active stock at a glance</div></div><button class="text-btn" data-view="ingredients">Manage inventory</button></div><div class="inventory-health-summary-grid"><button type="button" class="inventory-health-summary-item is-healthy" data-dashboard-status="Healthy"><span>Healthy Items</span><strong>${healthy}</strong></button><button type="button" class="inventory-health-summary-item is-low" data-dashboard-status="Low Stock"><span>Low Stock</span><strong>${low}</strong></button><button type="button" class="inventory-health-summary-item is-out" data-dashboard-status="Out of Stock"><span>Out Of Stock</span><strong>${out}</strong></button><button type="button" class="inventory-health-summary-item is-expiring" data-dashboard-status="Expiring Soon"><span>Expiring Soon</span><strong>${expiringSevenDayCount}</strong></button></div></section>`;
+  const adminOperationalCards = [
+    metric('Reservations', todayReservations.length.toLocaleString(), shellIcon('calendar'), 'orange-icon', 'Scheduled for today'),
+    metric('Walk-ins', todayWalkIns.toLocaleString(), shellIcon('person'), 'purple-icon', 'Recorded today')
+  ];
   const cards = state.role === 'Receptionist'
-    ? [metric("Today's reservations", todayReservations.length, shellIcon('calendar'), 'orange-icon', `${pendingReservations.length} awaiting confirmation`), metric('Guests expected', todayReservations.reduce((sum, item) => sum + Number(item.guests), 0), shellIcon('person'), 'green-icon', 'Across today’s bookings'), metric('Checked in', checkedInReservations, shellIcon('check'), 'purple-icon', 'Guests currently seated'), metric('Open tables', all('restaurantTables').filter(table => table.status !== 'Needs cleaning' && ['Available', 'Reserved Later'].includes(liveTableAvailability(table, todayDate, reservations).status)).length, shellIcon('home'), 'orange-icon', 'Includes tables with a safe gap before reservations')]
+    ? [
+      metric("Today's reservations", todayReservations.length, shellIcon('calendar'), 'orange-icon', 'Scheduled for today'),
+      metric('Pending reservations', pendingReservations.length, shellIcon('clock'), 'orange-icon', 'Awaiting confirmation'),
+      metric('Walk-ins today', todayWalkIns, shellIcon('person'), 'purple-icon', 'Recorded today'),
+      metric('Currently seated', seatedCovers, shellIcon('check'), 'green-icon', 'Covers across seated reservations'),
+      metric('Upcoming arrivals', arrivingSoon, shellIcon('calendar'), 'orange-icon', 'Confirmed · next 2 hours'),
+      metric('Available tables', availableTableCount, shellIcon('home'), 'green-icon', 'Available now or before next booking')
+    ]
     : state.role === 'Chef / Kitchen Staff'
     ? (() => {
       const todayRows = state.productionBoard.loaded
@@ -2510,14 +2504,21 @@ function roleDashboard() {
       const target = activeRecipes.reduce((sum, item) => sum + Number(item.prepTarget || 30), 0);
       const cooking = todayRows.filter(item => item.status === 'Cooking').reduce((sum, item) => sum + Number(item.expectedCovers || 0), 0);
       const ready = todayRows.filter(item => item.status === 'Ready').reduce((sum, item) => sum + Number(item.expectedCovers || 0), 0);
+      const activeBatches = todayRows.filter(item => ['Cooking', 'Ready'].includes(item.status)).length;
       const preparedWasteToday = all('preparedFoodWasteLogs').filter(item => item.date === todayDate)
         .reduce((sum, item) => sum + Number(item.quantity || 0), 0);
       const lowStockToday = ingredients.filter(item => ['Out of Stock', 'Low Stock'].includes(stockStatus(item))).length;
+      const portionsProducedToday = all('productionLogs').filter(item => item.date === todayDate)
+        .reduce((sum, item) => sum + Number(item.coversProduced || 0), 0);
+      const batchStatusValue = state.productionBoard.loading
+        ? 'Loading…'
+        : state.productionBoard.error ? 'Unavailable' : activeBatches;
       return [
         metric("Today's production target", target, shellIcon('chef-hat'), 'purple-icon', `${activeRecipes.length} active recipes`),
-        metric('Cooking portions', cooking, shellIcon('clock'), 'orange-icon', 'Currently in progress'),
-        metric('Ready portions', ready, shellIcon('check'), 'green-icon', 'Available for service'),
-        metric('Remaining portions', Math.max(0, target - ready - cooking), shellIcon('trend-up'), 'purple-icon', 'Target less ready and cooking'),
+        metric('Portions produced today', portionsProducedToday, shellIcon('check'), 'green-icon', 'Recorded production logs'),
+        metric('Active production batches', batchStatusValue, shellIcon('clock'), 'orange-icon', 'Cooking or ready · not customer orders'),
+        metric('Cooking portions', state.productionBoard.loading ? 'Loading…' : state.productionBoard.error ? 'Unavailable' : cooking, shellIcon('clock'), 'orange-icon', 'Currently in progress'),
+        metric('Ready portions', state.productionBoard.loading ? 'Loading…' : state.productionBoard.error ? 'Unavailable' : ready, shellIcon('check'), 'green-icon', 'Available for service'),
         metric('Ingredient waste today', all('wasteLogs').filter(item => item.date === todayDate).length, shellIcon('trash'), 'red-icon', 'Raw ingredient entries'),
         metric('Prepared waste today', preparedWasteToday, shellIcon('trash'), 'red-icon', 'Discarded prepared portions'),
         metric('Low stock alerts', lowStockToday, shellIcon('alert'), 'orange-icon', 'Out of stock or below minimum')
@@ -2525,125 +2526,115 @@ function roleDashboard() {
     })()
     : state.role === 'Inventory Clerk'
       ? (() => {
-        const statusMovement = status => movementPeriods.forIngredients(new Set(
-          ingredients.filter(item => stockStatus(item) === status).map(item => item.id)
-        ));
-        const outTrend = statusMovement('Out of Stock');
-        const lowTrend = statusMovement('Low Stock');
-        const healthyTrend = statusMovement('Healthy');
         return [
-          metric('Out of stock items', out, shellIcon('alert'), 'red-icon', `Immediate replenishment needed${inventoryTrendMarkup(outTrend.current, outTrend.previous, 'movements')}`),
-          metric('Low stock items', low, shellIcon('trend-down'), 'orange-icon', `Below minimum level${inventoryTrendMarkup(lowTrend.current, lowTrend.previous, 'movements')}`),
-          metric('Healthy stock items', healthy, shellIcon('check'), 'green-icon', `At safe stock level${inventoryTrendMarkup(healthyTrend.current, healthyTrend.previous, 'movements')}`),
-          metric('Total ingredients', ingredients.length, shellIcon('package'), 'purple-icon', `${money(inventoryValue())} inventory value`)
+          metric('Inventory Value', money(inventoryValue()), shellIcon('peso'), 'green-icon', 'On-hand stock × latest unit cost'),
+          metric('Total active ingredients', ingredients.length, shellIcon('package'), 'purple-icon', `${inactiveIngredients.length} inactive ingredients excluded from stock health`),
+          metric('Stock movements', selectedPeriodInventoryMovements.length, shellIcon('trend-up'), 'orange-icon', 'Recorded in the selected date range'),
+          metric('Expired lots', expiredBatchCount, shellIcon('alert'), 'red-icon', 'Active ingredients only')
         ];
       })()
       : canAccessRevenue()
-        ? revenueDashboardCards
+        ? adminFinancialCards
         : [metric('Low stock items', low + out, shellIcon('alert'), 'red-icon', 'Needs attention')];
   const recipeCategories = [...new Set(activeRecipes.map(item => item.category))];
-  const kitchenPanel = `<div class="panel"><div class="panel-header"><div><div class="panel-title">Kitchen activity</div><div class="panel-subtitle">Active recipes and production by category</div></div><button class="text-btn" data-view="production">Open production board →</button></div><div class="dashboard-list">${activeRecipes.slice(0, 5).map(item => `<div class="dashboard-list-row"><span class="recipe-icon">◇</span><div><strong>${esc(item.name)}</strong><small>${esc(item.category)} · ${item.ingredients.length} ingredients</small></div>${canSeeRecipeCosts ? `<span class="tag">${money(recipePortionCost(item))} / portion</span>` : ''}</div>`).join('') || '<p class="panel-subtitle">No active recipes are available.</p>'}</div><div class="category-chips">${recipeCategories.map(item => `<span>${esc(item)}</span>`).join('')}</div></div>`;
-  const costAnalytics = ['Administrator', 'Manager'].includes(state.role)
-    ? `<div class="panel dashboard-cost-analytics" data-live-dashboard="inventory-value"><div class="panel-header"><div><div class="panel-title">Inventory valuation &amp; cost analytics</div><div class="panel-subtitle">Current stock value and costs recorded today</div></div><button class="text-btn" data-view="reports">Open Reports</button></div><div class="inventory-valuation-hero"><span>Inventory value</span><strong>${money(inventoryValue())}</strong><small>Current stock × unit cost</small>${inventoryMovementValueTrend}</div><div class="analytics-stack"><div><span>Logged production cost <small> · ${productionToday} batches</small></span><strong>${money(productionCost(todayDate))}</strong></div><div><span>Logged waste cost <small> · ${wasteToday} entries</small></span><strong>${money(wasteCost(todayDate))}</strong></div></div></div>`
-    : state.role === 'Inventory Clerk'
-      ? `<div class="panel dashboard-cost-analytics" data-live-dashboard="inventory-value"><div class="panel-header"><div><div class="panel-title">Inventory valuation</div><div class="panel-subtitle">Current stock multiplied by unit cost</div></div><button class="text-btn" data-view="reports">Open Reports</button></div><div class="inventory-valuation-hero"><span>Inventory value</span><strong>${money(inventoryValue())}</strong><small>Current stock × unit cost</small>${inventoryMovementValueTrend}</div></div>`
-    : '';
+  const kitchenQueueRows = state.productionBoard.rows
+    .filter(item => item.serviceDate === todayDate)
+    .slice(0, 5);
+  const kitchenQueue = state.productionBoard.loading
+    ? '<p class="panel-subtitle" role="status">Loading today’s production batches…</p>'
+    : `<div class="dashboard-list">${kitchenQueueRows.map(item => `<div class="dashboard-list-row"><span class="recipe-icon">◇</span><div><strong>${esc(item.recipeName || recipe(item.recipeId)?.name || 'Recipe')}</strong><small>${Number(item.expectedCovers || 0)} portions · Batch ${Number(item.batchNumber || 0)}</small></div><span class="status">${esc(item.status)}</span></div>`).join('') || '<p class="panel-subtitle">No production batches recorded today.</p>'}</div>`;
+  const kitchenPanel = `<div class="panel" data-live-dashboard="kitchen-activity"><div class="panel-header"><div><div class="panel-title">Kitchen activity</div><div class="panel-subtitle">Production queue and active recipes</div></div><button class="text-btn" data-view="production">Open production board →</button></div><h3 class="dashboard-subsection-title">Production queue</h3>${kitchenQueue}<h3 class="dashboard-subsection-title">Active recipes</h3><div class="dashboard-list">${activeRecipes.slice(0, 5).map(item => `<div class="dashboard-list-row"><span class="recipe-icon">◇</span><div><strong>${esc(item.name)}</strong><small>${esc(item.category)} · ${item.ingredients.length} ingredients</small></div>${canSeeRecipeCosts ? `<span class="tag">${money(recipePortionCost(item))} / portion</span>` : ''}</div>`).join('') || '<p class="panel-subtitle">No active recipes are available.</p>'}</div><div class="category-chips">${recipeCategories.map(item => `<span>${esc(item)}</span>`).join('')}</div></div>`;
   const reservationPanel = `<div class="panel reservation-summary-panel" data-live-dashboard="reservation-summary"><div class="panel-header"><div><div class="panel-title">Reservation service</div><div class="reservation-attention-summary" role="group" aria-label="Reservation attention summary"><span><strong>${todayReservations.length}</strong> today</span><span><strong>${pendingReservations.length}</strong> pending approval</span><span><strong>${unassignedToday}</strong> unassigned today</span><span><strong>${arrivingSoon}</strong> arriving in 2 hours</span></div></div><button class="text-btn" data-view="reservations">Manage reservations</button></div><div class="dashboard-list">${prioritizedReservations.map(item => `<div class="dashboard-list-row"><span class="ingredient-dot">${esc(item.name.charAt(0))}</span><div><strong>${esc(item.name)}</strong><small>${esc(item.time)} · ${item.guests} guests · ${esc(item.table || 'Unassigned')}</small></div><span class="status">${esc(item.status)}</span></div>`).join('') || '<p class="panel-subtitle">No reservations scheduled for today.</p>'}</div></div>`;
-  const hasPriorityAlerts = out > 0 || low > 0 || expiringSevenDayCount > 0 || expiredBatchCount > 0;
+  const hasPriorityAlerts = out > 0 || low > 0 || expiringSevenDayCount > 0
+    || (state.role !== 'Administrator' && expiredBatchCount > 0);
   const priorityAlerts = inventoryRoles
     ? `<section class="inventory-priority-panel" data-live-dashboard="inventory-alerts" aria-labelledby="inventory-priority-title"><div class="inventory-priority-heading"><div><div class="eyebrow">Daily inventory focus</div><h2 id="inventory-priority-title">Priority alerts</h2></div><span class="inventory-alert-count">${hasPriorityAlerts ? 'Needs attention' : 'All clear'}</span></div><div class="inventory-priority-alerts">
         <button type="button" class="inventory-priority-alert is-critical" data-dashboard-status="Out of Stock"><span class="inventory-alert-symbol" aria-hidden="true">!</span><span><strong>${out} out of stock</strong><small>Items at zero on-hand quantity</small></span><span class="inventory-alert-arrow" aria-hidden="true">→</span></button>
         <button type="button" class="inventory-priority-alert is-warning" data-dashboard-status="Low Stock"><span class="inventory-alert-symbol" aria-hidden="true">!</span><span><strong>${low} low stock</strong><small>Items at or below minimum</small></span><span class="inventory-alert-arrow" aria-hidden="true">→</span></button>
         <div class="inventory-priority-alert is-expiry"><span class="inventory-alert-symbol" aria-hidden="true">◷</span><span><strong>${expiringSevenDayCount} expiring soon</strong><small>Ingredients with dated stock in 7 days</small></span></div>
-        ${expiredBatchCount ? `<div class="inventory-priority-alert is-critical"><span class="inventory-alert-symbol" aria-hidden="true">!</span><span><strong>${expiredBatchCount} expired lots</strong><small>Review expired stock batches</small></span></div>` : ''}
+        ${state.role !== 'Administrator' && expiredBatchCount ? `<div class="inventory-priority-alert is-critical"><span class="inventory-alert-symbol" aria-hidden="true">!</span><span><strong>${expiredBatchCount} expired lots</strong><small>Active ingredients only · review expired stock</small></span></div>` : ''}
       </div></section>`
     : '';
-  const inventoryHealthRows = ingredients
-    .map(item => ({
-      item,
-      status: stockStatus(item),
-      nearestExpiry: nearestExpiryByIngredient.get(String(item.id)) || null
-    }))
-    .filter(row => state.ingredientStatus === 'All' || row.status === state.ingredientStatus)
-    .sort((left, right) => {
-      const statusPriority = { 'Out of Stock': 0, 'Low Stock': 1, Healthy: 2 };
-      const statusDifference = statusPriority[left.status] - statusPriority[right.status];
-      if (statusDifference) return statusDifference;
-      const leftExpiry = left.nearestExpiry?.expiry.daysUntilExpiry ?? Infinity;
-      const rightExpiry = right.nearestExpiry?.expiry.daysUntilExpiry ?? Infinity;
-      return leftExpiry - rightExpiry || String(left.item.name).localeCompare(String(right.item.name));
-    })
-    .slice(0, 8);
-  const inventoryHealthPanel = `<div class="panel inventory-health-panel" data-live-dashboard="inventory-health"><div class="panel-header"><div><div class="panel-title">Inventory health</div><div class="panel-subtitle">Current stock, nearest expiry, and status</div></div><button class="text-btn" data-view="ingredients">Manage inventory</button></div><div class="quick-filters inventory-health-filters">${['All', 'Out of Stock', 'Low Stock', 'Healthy'].map(item => `<button type="button" class="${state.ingredientStatus === item ? 'active' : ''} ${item === 'Out of Stock' ? 'filter-out' : item === 'Low Stock' ? 'filter-low' : item === 'Healthy' ? 'filter-healthy' : ''}" data-inventory-health-filter="${item}" aria-pressed="${state.ingredientStatus === item}">${item}<b>${item === 'All' ? ingredients.length : ingredients.filter(x => stockStatus(x) === item).length}</b></button>`).join('')}</div><div class="inventory-health-table-wrap"><table class="inventory-health-table"><thead><tr><th scope="col">Ingredient</th><th scope="col">Current stock</th><th scope="col">Days to expiry</th><th scope="col">Status</th></tr></thead><tbody>${inventoryHealthRows.map(({ item, status, nearestExpiry }) => {
-    const expiryDays = nearestExpiry?.expiry.daysUntilExpiry;
-    const expiryTone = !nearestExpiry ? 'is-neutral'
-      : nearestExpiry.expiry.status === 'Expired' ? 'is-expired'
-        : expiryDays <= 3 ? 'is-soon'
-          : expiryDays <= 7 ? 'is-warning'
-            : 'is-healthy';
-    const statusTone = status === 'Healthy' ? 'status-good' : status === 'Out of Stock' ? 'status-out' : 'status-low';
-    return `<tr data-view="ingredients"><td data-label="Ingredient"><strong class="inventory-health-item-name">${esc(item.name)}</strong></td><td data-label="Current stock"><span class="inventory-health-stock"><strong>${formatStockQuantity(item.stock)} ${esc(item.unit)}</strong><small>Minimum ${formatStockQuantity(item.minimum)} ${esc(item.unit)}</small></span></td><td data-label="Days to expiry"><span class="inventory-health-expiry ${expiryTone}">${esc(nearestExpiry ? inventoryExpiryLabel(expiryDays) : 'Not tracked')}</span></td><td data-label="Status"><span class="status ${statusTone}">${status}</span></td></tr>`;
-  }).join('') || '<tr><td class="inventory-health-empty" colspan="4">No ingredients match this status.</td></tr>'}</tbody></table></div></div>`;
-  const expiringSoonPanel = `<section class="panel inventory-expiring-panel" data-live-dashboard="inventory-expiry" aria-labelledby="inventory-expiring-title"><div class="panel-header"><div><div class="panel-title" id="inventory-expiring-title">Expiring soon</div><div class="panel-subtitle">Prioritized by the earliest dated stock</div></div><span class="inventory-panel-icon inventory-expiry-icon" aria-hidden="true">◷</span></div><div class="inventory-expiry-summary"><div><strong>${expiringTodayCount}</strong><span>Expiring today</span></div><div><strong>${expiringThreeDayCount}</strong><span>In the next 3 days</span></div><div><strong>${expiringSevenDayCount}</strong><span>In the next 7 days</span></div></div><div class="inventory-expiring-list">${expiringIngredients.slice(0, 5).map(({ batch, product, expiry }) => `<div class="inventory-expiring-row ${expiry.daysUntilExpiry === 0 ? 'is-today' : ''}"><span class="inventory-expiry-mark ${expiry.daysUntilExpiry === 0 ? 'is-today' : expiry.daysUntilExpiry <= 3 ? 'is-soon' : ''}" aria-hidden="true">!</span><div><strong>${esc(product.name)}</strong><small>${formatStockQuantity(batch.quantityRemaining)} ${esc(product.unit)} · ${esc(inventoryBatchLabel(batch))}</small></div><span class="inventory-expiry-days">${expiry.daysUntilExpiry === 0 ? 'Today' : `${expiry.daysUntilExpiry} day${expiry.daysUntilExpiry === 1 ? '' : 's'}`}</span></div>`).join('') || '<p class="inventory-empty-state">No ingredients are due to expire in the next 7 days.</p>'}</div></section>`;
-  const recentInventoryActivities = all('inventoryTransactions').map(item => ({
-    date: item.date || '',
-    kind: Number(item.quantity) > 0 ? 'Received' : (item.type || 'Adjusted'),
-    name: ingredientById.get(String(item.ingredientId))?.name || 'Inventory item',
-    detail: `${Number(item.quantity) > 0 ? '+' : ''}${formatStockQuantity(item.quantity)} ${ingredientById.get(String(item.ingredientId))?.unit || ''}`.trim(),
-    time: item.date || ''
-  })).sort((left, right) => right.date.localeCompare(left.date));
-  const recentActivityPanel = `<section class="panel inventory-activity-panel" data-live-dashboard="inventory-activity" aria-labelledby="inventory-activity-title"><div class="panel-header"><div><div class="panel-title" id="inventory-activity-title">Recent activity</div><div class="panel-subtitle">Latest inventory movements</div></div><span class="inventory-panel-icon" aria-hidden="true">↻</span></div><div class="inventory-activity-list">${recentInventoryActivities.slice(0, 5).map(item => `<div class="inventory-activity-row"><span class="inventory-activity-dot ${item.kind === 'Received' ? 'is-received' : 'is-adjusted'}" aria-hidden="true">${item.kind === 'Received' ? '+' : '−'}</span><div><strong>${esc(item.kind)} · ${esc(item.name)}</strong><small>${esc(item.detail)}</small></div><time${item.time ? ` datetime="${esc(item.time)}"` : ''}>${esc(inventoryActivityDateLabel(item.time))}</time></div>`).join('') || '<p class="inventory-empty-state">Inventory activity will appear here when stock is received or adjusted.</p>'}</div></section>`;
+  const approvalAlertPanel = canAccess('approvals') && pendingBillApprovals.length
+    ? `<section class="inventory-priority-panel dashboard-approval-alert" data-live-dashboard="approval-alert" aria-label="Pending bill approvals"><div class="inventory-priority-heading"><div><div class="eyebrow">Pending approvals</div><h2>${pendingBillApprovals.length} bill request${pendingBillApprovals.length === 1 ? '' : 's'} need review</h2></div><button type="button" class="text-btn" data-view="approvals">Review approvals →</button></div></section>`
+    : '';
   const revenueDashboardErrorPanel = canAccessRevenue() && revenueDashboardError
     ? `<div class="panel error-state" data-live-dashboard="revenue-error" role="alert">${esc(revenueDashboardError)} <button class="ghost-btn" data-action="retry-revenue-dashboard">Retry dashboard</button></div>`
     : '';
-  const fohMetrics = canAccess('reservations') ? `<div class="panel front-of-house-panel" data-live-dashboard="front-of-house"><div class="panel-title">Front-of-house today</div><div class="metric-grid compact-metric-grid">${metric('Reservations', todayReservations.length, shellIcon('calendar'), 'orange-icon', 'Scheduled today')}${metric('Walk-ins', todayWalkIns, shellIcon('person'), 'purple-icon', 'Recorded today')}${metric('Seated covers', seatedCovers, shellIcon('check'), 'green-icon', 'Currently seated')}</div></div>` : '';
-  const inventoryDashboardPanels = `<div class="dashboard-grid inventory-control-grid">${inventoryHealthPanel}<div class="inventory-dashboard-side-rail">${expiringSoonPanel}${recentActivityPanel}</div></div>`;
-  const operationalPanels = state.role === 'Inventory Clerk'
+  const fohMetrics = state.role === 'Manager'
+    ? `<section class="admin-dashboard-section" aria-labelledby="manager-front-of-house-title"><h2 class="admin-dashboard-section-title" id="manager-front-of-house-title">Front of House Overview</h2><div class="metric-grid role-metric-grid admin-dashboard-operations-grid" data-live-dashboard="reservation-summary">${adminOperationalCards.join('')}</div></section>`
+    : '';
+  const inventoryDashboardPanels = `${state.role === 'Manager' ? managerInventoryKpiSection : ''}${inventoryHealthSummary}`;
+  const kitchenPriorityAlerts = state.role === 'Chef / Kitchen Staff'
+    ? `<section class="inventory-priority-panel kitchen-ingredient-alerts" data-live-dashboard="kitchen-ingredient-alerts" aria-labelledby="kitchen-ingredient-alerts-title"><div class="inventory-priority-heading"><div><div class="eyebrow">Kitchen ingredients</div><h2 id="kitchen-ingredient-alerts-title">Ingredient availability</h2></div><span class="inventory-alert-count">${out || low ? 'Needs attention' : 'All clear'}</span></div><div class="inventory-priority-alerts">${out ? `<button type="button" class="inventory-priority-alert is-critical" data-dashboard-status="Out of Stock"><span class="inventory-alert-symbol" aria-hidden="true">!</span><span><strong>${out} out of stock</strong><small>Active ingredients at zero on-hand quantity</small></span><span class="inventory-alert-arrow" aria-hidden="true">→</span></button>` : ''}${low ? `<button type="button" class="inventory-priority-alert is-warning" data-dashboard-status="Low Stock"><span class="inventory-alert-symbol" aria-hidden="true">!</span><span><strong>${low} low stock</strong><small>Active ingredients at or below minimum</small></span><span class="inventory-alert-arrow" aria-hidden="true">→</span></button>` : ''}${out || low ? '' : '<p class="inventory-empty-state">No inventory shortages detected among active ingredients.</p>'}</div></section>`
+    : '';
+  const operationalPanels = state.role === 'Receptionist'
+    ? ''
+    : state.role === 'Inventory Clerk'
     ? inventoryDashboardPanels
     : state.role === 'Manager'
-      ? `${inventoryDashboardPanels}<div class="dashboard-grid">${reservationPanel}</div>`
+      ? inventoryDashboardPanels
       : `${inventoryDashboardPanels}<div class="dashboard-grid">${reservationPanel}</div>`;
-  const dashboardReport = (id, title, description, reportTab, rowsKey, valueKey, labelKey, type, unit, view = 'reports') =>
-    dashboardReportChart({ id, title, description, reportTab, rowsKey, valueKey, labelKey, type, unit, view });
+  const dashboardReport = (id, title, description, reportTab, rowsKey, valueKey, labelKey, type, unit, view = 'reports', indexAxis = 'x', dashboardClass = '') =>
+    dashboardReportChart({ id, title, description, reportTab, rowsKey, valueKey, labelKey, type, unit, view, indexAxis, dashboardClass });
+  const dashboardInsightSpecStart = reportChartSpecs.length;
   let summaryCharts = '';
   if (state.role === 'Receptionist') {
     const upcomingReservations = reservations.filter(item =>
-      item.date >= businessDate
-      && item.date <= dateOffset(businessDate, 6)
+      item.date >= rangeStart
+      && item.date <= rangeEnd
       && !['Cancelled', 'Completed', 'No-show'].includes(item.status)
     );
     const reservationsByStatus = [...upcomingReservations.reduce((counts, item) => {
       counts.set(item.status, (counts.get(item.status) || 0) + 1);
       return counts;
     }, new Map())].map(([status, count]) => ({ status, count }));
-    const guestsByDate = [...upcomingReservations.reduce((guests, item) => {
-      guests.set(item.date, (guests.get(item.date) || 0) + Number(item.guests || 0));
-      return guests;
+    const reservationsByDate = [...upcomingReservations.reduce((counts, item) => {
+      counts.set(item.date, (counts.get(item.date) || 0) + 1);
+      return counts;
     }, new Map())]
       .sort(([left], [right]) => left.localeCompare(right))
-      .map(([date, guests]) => ({ date, guests }));
+      .map(([date, count]) => ({ date, count }));
+    const reservationsByType = [...upcomingReservations.reduce((counts, item) => {
+      const type = String(item.type || 'Unspecified');
+      counts.set(type, (counts.get(type) || 0) + 1);
+      return counts;
+    }, new Map())].map(([type, count]) => ({ type, count }));
     summaryCharts = [
-      reportChartPanel('dashboardReservationStatus', 'Upcoming reservations by status', 'Active reservations over the next 7 days.', reservationsByStatus, 'count', 'status', 'doughnut', 'reservations', false, 'No upcoming reservations.', 'dashboard'),
-      reportChartPanel('dashboardExpectedGuests', 'Expected guests by day', 'Guest counts for active reservations over the next 7 days.', guestsByDate, 'guests', 'date', 'bar', 'guests', false, 'No upcoming reservations.', 'dashboard')
+      reportChartPanel('dashboardReservationStatus', 'Reservations by status', 'Active reservations in the selected period.', reservationsByStatus, 'count', 'status', 'doughnut', 'reservations', false, 'No reservations recorded in this period.', 'reservations'),
+      reportChartPanel('dashboardReservationTrend', 'Reservations by day', 'Active reservations in the selected period.', reservationsByDate, 'count', 'date', 'line', 'reservations', false, 'No reservations recorded in this period.', 'reservations'),
+      reportChartPanel('dashboardReservationType', 'Walk-ins vs. reservations', 'Recorded booking types in the selected period.', reservationsByType, 'count', 'type', 'doughnut', 'reservations', false, 'No reservations recorded in this period.', 'reservations', '', false, 'x', 'dashboard-reservation-type-chart')
     ].join('');
   } else if (state.role === 'Administrator') {
     summaryCharts = [
-      dashboardReport('dashboardRevenueSummary', 'Closed-bill revenue by day', 'Net revenue grouped by Manila business date.', 'daily_revenue', 'rows', 'net_revenue', 'period', 'bar', 'currency'),
-      dashboardReport('dashboardInventorySummary', 'Inventory valuation by category', 'Current stock valuation using latest ingredient costs.', 'inventory', 'valuation_by_category', 'valuation', 'category', 'bar', 'currency'),
+      dashboardReport('dashboardRevenueSummary', 'Closed-bill revenue by day', 'Net revenue grouped by Manila business date.', 'daily_revenue', 'rows', 'net_revenue', 'period', 'line', 'currency'),
+      dashboardReport('dashboardInventorySummary', 'Inventory valuation by category', 'Current stock valuation using latest ingredient costs, including inactive stock.', 'inventory', 'valuation_by_category', 'valuation', 'category', 'bar', 'currency', 'reports', 'y'),
       dashboardReport('dashboardWasteSummary', 'Ingredient waste cost by reason', 'Share of ingredient waste cost grouped by recorded reason.', 'waste', 'by_reason', 'waste_cost', 'reason', 'doughnut', 'currency'),
-      dashboardReport('dashboardProductionSummary', 'Portions produced by dish', 'Recorded portions produced, grouped by dish.', 'production', 'rows', 'covers_produced', 'recipe', 'bar', 'portions')
+      dashboardReport('dashboardProductionSummary', 'Portions produced by dish', 'Recorded portions produced, grouped by dish.', 'production', 'rows', 'covers_produced', 'recipe', 'bar', 'portions', 'reports', 'y')
     ].join('');
   } else if (state.role === 'Manager') {
     summaryCharts = [
       dashboardReport('dashboardSalesPerformance', 'Closed-bill revenue trend', 'Net revenue grouped by reporting period.', 'revenue_trend', 'rows', 'net_revenue', 'period', 'line', 'currency'),
-      dashboardReport('dashboardCustomerActivity', 'Customers served', 'Actual bill counts; no estimate is used.', 'customer_count', 'rows', 'customers_served', 'period', 'bar', 'customers'),
-      dashboardReport('dashboardInventoryOverview', 'Inventory valuation by category', 'Current stock valuation using latest ingredient costs.', 'inventory', 'valuation_by_category', 'valuation', 'category', 'bar', 'currency'),
+      dashboardReport('dashboardCustomerActivity', 'Customers served', 'Actual bill counts; no estimate is used.', 'customer_count', 'rows', 'customers_served', 'period', 'line', 'customers'),
+      dashboardReport('dashboardInventoryOverview', 'Inventory valuation by category', 'Current stock valuation using latest ingredient costs, including inactive stock.', 'inventory', 'valuation_by_category', 'valuation', 'category', 'bar', 'currency', 'reports', 'y'),
       dashboardReport('dashboardFoodCostSummary', 'Food cost over time', 'Food cost percentage by reporting period.', 'food_cost', 'rows', 'food_cost_pct', 'period', 'line', '%')
     ].join('');
   } else if (state.role === 'Inventory Clerk') {
+    const ingredientsByCategory = [...ingredients.reduce((counts, item) => {
+      const category = String(item.category || 'Uncategorized');
+      counts.set(category, (counts.get(category) || 0) + 1);
+      return counts;
+    }, new Map())].map(([category, count]) => ({ category, count }));
+    const movementsByDate = [...selectedPeriodInventoryMovements.reduce((counts, item) => {
+      counts.set(item.date, (counts.get(item.date) || 0) + 1);
+      return counts;
+    }, new Map())]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([date, movements]) => ({ date, movements }));
     summaryCharts = [
-      dashboardReport('dashboardInventorySummary', 'Ingredients by category', 'Ingredient counts by category.', 'inventory', 'valuation_by_category', 'ingredients', 'category', 'bar', 'ingredients'),
-      dashboardReport('dashboardWasteSummary', 'Waste quantity by ingredient', 'Quantities are labelled with each ingredient unit.', 'waste', 'by_ingredient', 'quantity', 'name', 'bar')
+      reportChartPanel('dashboardInventorySummary', 'Active stock health by category', 'Active ingredient counts by category; inactive stock remains included in valuation.', ingredientsByCategory, 'count', 'category', 'bar', 'ingredients', false, 'No active ingredients are available.', 'ingredients', '', false, 'y'),
+      reportChartPanel('dashboardInventoryMovements', 'Inventory movements by day', 'Recorded receiving and adjustment entries in the selected period.', movementsByDate, 'movements', 'date', 'line', 'movements', false, 'No inventory movements recorded in this period.', 'receiving'),
+      dashboardReport('dashboardWasteSummary', 'Waste quantity by ingredient', 'Quantities are labelled with each ingredient unit.', 'waste', 'by_ingredient', 'quantity', 'name', 'bar', '', 'reports', 'y', 'dashboard-inventory-waste-chart')
     ].join('');
   } else if (state.role === 'Chef / Kitchen Staff') {
     const [rangeStart, rangeEnd] = dateRangeBounds();
@@ -2661,13 +2652,74 @@ function roleDashboard() {
     const preparedWasteByDish = [...wasteByDish.values()]
       .sort((left, right) => right.portions - left.portions || left.name.localeCompare(right.name))
       .slice(0, 8);
+    const productionByDay = [...selectedPeriodProduction.reduce((counts, item) => {
+      counts.set(item.date, (counts.get(item.date) || 0) + Number(item.coversProduced || 0));
+      return counts;
+    }, new Map())]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([date, portions]) => ({ date, portions }));
+    const todayRows = state.productionBoard.loaded
+      ? state.productionBoard.rows.filter(item => item.serviceDate === todayDate)
+      : [];
+    const productionByStatus = [...todayRows.reduce((counts, item) => {
+      counts.set(item.status, (counts.get(item.status) || 0) + 1);
+      return counts;
+    }, new Map())].map(([status, batches]) => ({ status, batches }));
     summaryCharts = [
-      dashboardReport('dashboardProductionSummary', 'Portions produced by dish', 'Recorded portions produced, grouped by dish.', 'production', 'rows', 'covers_produced', 'recipe', 'bar', 'portions'),
-      reportChartPanel('dashboardPreparedWasteSummary', 'Prepared food waste by dish', 'Recorded prepared-food waste in portions, grouped by dish.', preparedWasteByDish, 'portions', 'name', 'bar', 'portions', false, 'No prepared-food waste in this period.', 'waste', '', false, 'Open Waste Logs')
+      dashboardReport('dashboardProductionSummary', 'Portions produced by dish', 'Recorded portions produced, grouped by dish.', 'production', 'rows', 'covers_produced', 'recipe', 'bar', 'portions', 'reports', 'y'),
+      reportChartPanel('dashboardProductionTrend', 'Production by day', 'Recorded portions produced in the selected period.', productionByDay, 'portions', 'date', 'line', 'portions', false, 'No production batches recorded in this period.', 'production'),
+      reportChartPanel('dashboardProductionStatus', 'Production batches by status', 'Today’s recorded production batches grouped by their current status.', productionByStatus, 'batches', 'status', 'doughnut', 'batches', false, 'No production batches recorded today.', 'production', state.productionBoard.error || '', state.productionBoard.loading),
+      reportChartPanel('dashboardPreparedWasteSummary', 'Prepared food waste by dish', 'Recorded prepared-food waste in portions, grouped by dish.', preparedWasteByDish, 'portions', 'name', 'bar', 'portions', false, 'No prepared-food waste in this period.', 'waste', '', false, 'y')
     ].join('');
   }
-  const summaryChartGrid = summaryCharts ? `<div class="report-chart-grid dashboard-summary-chart-grid">${summaryCharts}</div>` : '';
-  return `<div class="welcome-row"><div><div class="eyebrow">${eyebrow}</div><h1>${dashboardGreeting()}</h1><p>${subtitle}</p><p class="dashboard-date">Business date · <time datetime="${businessDate}">${esc(businessDateLabel)}</time></p></div>${state.role === 'Receptionist' ? '<button class="primary-btn" data-action="open-reservation">+ New reservation</button>' : state.role === 'Inventory Clerk' || state.role === 'Administrator' || state.role === 'Manager' ? '<button class="primary-btn" data-action="open-receiving">+ Receive inventory</button>' : '<button class="primary-btn" data-view="production">Open production board</button>'}</div>${summaryChartGrid}${priorityAlerts}${revenueDashboardErrorPanel}<div class="metric-grid role-metric-grid" data-live-dashboard="metrics">${cards.join('')}</div>${fohMetrics}${state.role === 'Receptionist' ? `<div class="dashboard-grid">${reservationPanel}<div class="panel"><div class="panel-title">Front-of-house checklist</div><div class="checklist"><span>✓ Confirm pending bookings</span><span>○ Check in arriving guests</span><span>○ Review table assignments</span></div></div></div>` : state.role === 'Chef / Kitchen Staff' ? `<div class="dashboard-grid">${kitchenPanel}<div class="panel"><div class="panel-title">Today’s kitchen checklist</div><div class="checklist"><span>✓ Review today’s prep targets</span><span>○ Start a batch from the production board</span><span>○ Mark each cooked batch ready</span></div></div></div>` : operationalPanels}${state.role === 'Chef / Kitchen Staff' ? '' : costAnalytics}`;
+  const dashboardRangeLabel = rangeStart && rangeEnd
+    ? `${inventoryActivityDateLabel(rangeStart)}–${inventoryActivityDateLabel(rangeEnd)}`
+    : '';
+  const dashboardChartSpecs = reportChartSpecs.slice(dashboardInsightSpecStart);
+  const dashboardInsightsLoading = Boolean(rangeStart && rangeEnd && rangeStart <= rangeEnd)
+    && dashboardReportTabsForRole().some(reportTab => !dashboardReportData(reportTab));
+  const dashboardInsightsPanel = insightsPanelMarkup(
+    dashboardChartSpecs,
+    'Dashboard Analytics',
+    dashboardRangeLabel,
+    'dashboard-summary-insights',
+    dashboardInsightsLoading
+  );
+  const summaryChartGrid = summaryCharts ? `<section class="admin-dashboard-section dashboard-analytics-section" aria-labelledby="dashboard-analytics-title"><div class="dashboard-analytics-heading"><h2 class="admin-dashboard-section-title" id="dashboard-analytics-title">Business Performance Overview</h2></div><div class="panel dashboard-analytics-panel"><div class="dashboard-analytics-panel-body"><p class="dashboard-analytics-description">These charts provide a visual overview of business performance, highlighting trends, changes, and patterns across the selected date range.</p><div class="dashboard-analytics-toolbar">${dateRangeControls()}</div><div class="report-chart-grid dashboard-summary-chart-grid">${summaryCharts}</div>${dashboardInsightsPanel}</div></div></section>` : '';
+  const productionBoardErrorPanel = state.role === 'Chef / Kitchen Staff' && state.productionBoard.error
+    ? `<div class="panel error-state" data-live-dashboard="production-board-error" role="alert"><strong>Production queue unavailable.</strong> ${esc(state.productionBoard.error)} <button class="ghost-btn" data-action="retry-production-board">Try again</button></div>`
+    : '';
+  const welcomeHeader = `<div class="welcome-row"><div><div class="eyebrow">${eyebrow}</div><h1>${dashboardGreeting()}</h1><p>${subtitle}</p><p class="dashboard-date">Business date · <time datetime="${businessDate}">${esc(businessDateLabel)}</time></p></div>${state.role === 'Receptionist' ? '<button class="primary-btn" data-action="open-reservation">+ New reservation</button>' : state.role === 'Inventory Clerk' || state.role === 'Administrator' || state.role === 'Manager' ? '<button class="primary-btn" data-action="open-receiving">+ Receive inventory</button>' : '<button class="primary-btn" data-view="production">Open production board</button>'}</div>`;
+  const roleKpiSectionTitles = {
+    Manager: 'Sales Performance',
+    Receptionist: 'Front of House Overview',
+    'Inventory Clerk': 'Inventory Overview',
+    'Chef / Kitchen Staff': 'Kitchen Operations'
+  };
+  const roleKpiSectionTitle = roleKpiSectionTitles[state.role] || '';
+  const roleKpiColumns = ['Manager', 'Inventory Clerk', 'Chef / Kitchen Staff'].includes(state.role) ? 'four' : 'three';
+  const roleDashboardKpis = roleKpiSectionTitle
+    ? `<section class="admin-dashboard-section" aria-labelledby="role-dashboard-kpi-title"><h2 class="admin-dashboard-section-title" id="role-dashboard-kpi-title">${esc(roleKpiSectionTitle)}</h2><div class="metric-grid role-metric-grid dashboard-role-kpi-grid dashboard-role-kpi-grid-${roleKpiColumns}" data-live-dashboard="metrics">${cards.join('')}</div></section>`
+    : '';
+  const managerDashboardRows = state.role === 'Manager'
+    ? `<div class="admin-dashboard-layout">${roleDashboardKpis}${fohMetrics}${inventoryDashboardPanels}</div>`
+    : '';
+  const inventoryClerkDashboardRows = state.role === 'Inventory Clerk'
+    ? `<div class="admin-dashboard-layout">${roleDashboardKpis}${inventoryDashboardPanels}</div>`
+    : '';
+  const kitchenDashboardRows = state.role === 'Chef / Kitchen Staff'
+    ? `<div class="admin-dashboard-layout">${roleDashboardKpis}<div class="dashboard-grid">${kitchenPanel}<div class="panel"><div class="panel-title">Today’s kitchen checklist</div><div class="checklist"><span>✓ Review today’s prep targets</span><span>○ Start a batch from the production board</span><span>○ Mark each cooked batch ready</span></div></div></div></div>`
+    : '';
+  if (state.role === 'Administrator') {
+    const adminDashboardRows = `<div class="admin-dashboard-layout">
+      <section class="admin-dashboard-section" aria-labelledby="admin-financial-title"><h2 class="admin-dashboard-section-title" id="admin-financial-title">Sales Performance</h2><div class="metric-grid role-metric-grid admin-dashboard-financial-grid" data-live-dashboard="metrics">${adminFinancialCards.join('')}</div></section>
+      <section class="admin-dashboard-section" aria-labelledby="admin-operations-title"><h2 class="admin-dashboard-section-title" id="admin-operations-title">Front of House Overview</h2><div class="metric-grid role-metric-grid admin-dashboard-operations-grid" data-live-dashboard="reservation-summary">${adminOperationalCards.join('')}</div></section>
+      <section class="admin-dashboard-section" aria-labelledby="admin-inventory-title"><div class="admin-inventory-refresh" data-live-dashboard="inventory-value"><div class="admin-dashboard-section-heading"><h2 class="admin-dashboard-section-title" id="admin-inventory-title">Inventory Overview</h2>${adminFoodCostKpi}</div><div class="admin-inventory-grid">${adminInventoryCards.join('')}</div></div></section>
+      ${inventoryHealthSummary}
+    </div>`;
+    return `${welcomeHeader}${priorityAlerts}${revenueDashboardErrorPanel}${adminDashboardRows}${approvalAlertPanel}${summaryChartGrid}`;
+  }
+  return `${welcomeHeader}${priorityAlerts}${approvalAlertPanel}${kitchenPriorityAlerts}${revenueDashboardErrorPanel}${productionBoardErrorPanel}${state.role === 'Manager' ? managerDashboardRows : state.role === 'Inventory Clerk' ? inventoryClerkDashboardRows : state.role === 'Chef / Kitchen Staff' ? kitchenDashboardRows : `${roleDashboardKpis}${fohMetrics}${state.role === 'Receptionist' ? `<div class="dashboard-grid receptionist-reservation-grid">${reservationPanel}</div>` : operationalPanels}`}${summaryChartGrid}`;
 }
 function inventoryBatchVisibility(productBatches, asOfDate = manilaBusinessToday()) {
   const classified = productBatches.map(batch => ({
@@ -3334,102 +3386,15 @@ function refreshLiveProductionBoard() {
   }
 }
 
-function kitchenHistoricalInsights(reportTab) {
-  if (!['Administrator', 'Manager'].includes(state.role)) return '';
-  const analyticsCard = (title, context, items, emptyMessage) => `
-    <section class="kitchen-analytics-card">
-      <div class="kitchen-analytics-heading"><div><h3>${esc(title)}</h3><p>${esc(context)}</p></div><span>${items.length}</span></div>
-      ${items.length ? `<ol>${items.map((item, index) => `<li class="${item.priority ? 'is-priority' : ''}">
-        <span class="kitchen-insight-rank">${String(index + 1).padStart(2, '0')}</span>
-        <span class="kitchen-insight-copy"><strong>${esc(item.name)}</strong>${item.priority ? '<small>Highest recorded</small>' : ''}</span>
-        <strong class="kitchen-insight-value">${esc(item.value)}</strong>
-      </li>`).join('')}</ol>` : `<p class="kitchen-insight-empty">${esc(emptyMessage)}</p>`}
-    </section>`;
-  const insightsHeading = title => `<div class="kitchen-report-insights-heading"><h2>${title}</h2><p>All recorded history · independent of the selected date range</p></div>`;
-
-  if (reportTab === 'production') {
-    const productionLogs = all('productionLogs');
-    const producedByDish = new Map();
-    productionLogs.forEach(log => {
-      const dish = recipe(log.recipeId);
-      if (!dish) return;
-      const current = producedByDish.get(dish.id) || { name: dish.name, portions: 0 };
-      const portions = log.coversProduced != null
-        ? Number(log.coversProduced)
-        : Math.round(Number(log.quantity || 0) * Number(dish.batchYield || 30));
-      current.portions += portions;
-      producedByDish.set(dish.id, current);
-    });
-    const mostProduced = [...producedByDish.values()].sort((a, b) => b.portions - a.portions).slice(0, 3);
-    const topConsumed = productionIngredientConsumption().slice(0, 3);
-    return `<section class="kitchen-report-insights" aria-label="Historical production insights">
-      ${insightsHeading('Historical production insights')}
-      <div class="kitchen-analytics-grid kitchen-report-analytics">
-        ${analyticsCard('Most produced dishes', 'All recorded production output', mostProduced.map(item => ({
-          name: item.name,
-          value: `${Number(item.portions.toFixed(2))} portions`
-        })), 'No completed production logged yet.')}
-        ${analyticsCard('Ingredient consumption', 'Estimated from recorded output and recipe quantities', topConsumed.map(item => ({
-          name: item.name,
-          value: `${Number(item.quantity.toFixed(2))} ${item.unit}`
-        })), 'No completed ingredient consumption yet.')}
-      </div>
-    </section>`;
-  }
-
-  if (reportTab === 'waste') {
-    const wasteByDish = new Map();
-    all('preparedFoodWasteLogs').forEach(log => {
-      const key = String(log.dishName || '').trim();
-      if (!key) return;
-      const current = wasteByDish.get(key) || { name: key, portions: 0 };
-      current.portions += Number(log.quantity || 0);
-      wasteByDish.set(key, current);
-    });
-    const mostWasted = [...wasteByDish.values()].sort((a, b) => b.portions - a.portions).slice(0, 3);
-    return `<section class="kitchen-report-insights" aria-label="Historical waste insights">
-      ${insightsHeading('Historical waste insights')}
-      <div class="kitchen-analytics-grid kitchen-report-analytics">
-        ${analyticsCard('Most wasted dishes', 'All recorded prepared-food waste entries', mostWasted.map((item, index) => ({
-          name: item.name,
-          value: `${Number(item.portions.toFixed(2))} portions`,
-          priority: index === 0
-        })), 'No prepared-food waste logged yet.')}
-      </div>
-    </section>`;
-  }
-
-  return '';
-}
-
-function productionIngredientConsumption() {
-  const consumedIngredients = new Map();
-  all('productionLogs').forEach(log => {
-    const dish = recipe(log.recipeId);
-    if (!dish) return;
-    const producedPortions = log.coversProduced != null
-      ? Number(log.coversProduced)
-      : Math.round(Number(log.quantity || 0) * Number(dish.batchYield || 30));
-    dish.ingredients.forEach(line => {
-      const product = ingredient(line.ingredientId);
-      if (!product) return;
-      const scale = producedPortions / Math.max(1, Number(dish.batchYield || 30));
-      const current = consumedIngredients.get(product.id) || { name: product.name, unit: product.unit, quantity: 0 };
-      current.quantity += Number(line.quantity || 0) * scale;
-      consumedIngredients.set(product.id, current);
-    });
-  });
-  return [...consumedIngredients.values()].sort((left, right) => right.quantity - left.quantity);
-}
-
 async function loadProductionBoard(force = false, { renderUI = true } = {}) {
   const date = today();
   const board = state.productionBoard;
   if (!state.user || board.loading || (!force && board.loaded && board.date === date)) return false;
+  const dashboardKitchenView = () => state.view === 'dashboard' && state.role === 'Chef / Kitchen Staff';
   board.loading = true;
   board.date = date;
   board.error = '';
-  if (renderUI && ['production', 'recipes'].includes(state.view)) render();
+  if (renderUI && (['production', 'recipes'].includes(state.view) || dashboardKitchenView())) render();
   try {
     board.rows = await window.supabaseRecord.loadProductionBatches(date);
     board.loaded = true;
@@ -3441,7 +3406,7 @@ async function loadProductionBoard(force = false, { renderUI = true } = {}) {
     return false;
   } finally {
     board.loading = false;
-    if (renderUI && ['production', 'recipes'].includes(state.view)) render();
+    if (renderUI && (['production', 'recipes'].includes(state.view) || dashboardKitchenView())) render();
   }
 }
 function kitchenProductionSummary(rows) {
@@ -9097,11 +9062,104 @@ function dailyRevenueChart(rows) {
     rows,
     'net_revenue',
     'period',
-    'bar',
+    'line',
     'currency',
     !reportHasClosedBills(rows),
     'No closed bills in this range.'
   );
+}
+function formatInsightValue(spec, value) {
+  if (spec.unit === 'currency') return money(value);
+  const formatted = Number.isInteger(value) ? value.toLocaleString() : Number(value.toFixed(2)).toLocaleString();
+  return spec.unit ? `${formatted} ${spec.unit}` : formatted;
+}
+function chartInsightRecommendation(spec, first, last, peak, low, formatValue) {
+  if (spec.type === 'line') {
+    if (peak.value === low.value) {
+      return `No displayed point differs from ${formatValue(peak.value)}; this chart does not identify a time-specific follow-up.`;
+    }
+    const change = last.value - first.value;
+    if (change > 0) {
+      return `Review the net increase of ${formatValue(change)} from ${first.label} to ${last.label} against the displayed high (${formatValue(peak.value)}) and low (${formatValue(low.value)}).`;
+    }
+    if (change < 0) {
+      return `Review the net decrease of ${formatValue(Math.abs(change))} from ${first.label} to ${last.label} against the displayed high (${formatValue(peak.value)}) and low (${formatValue(low.value)}).`;
+    }
+    return `The endpoints match at ${formatValue(first.value)}, while the displayed range is ${formatValue(low.value)} to ${formatValue(peak.value)}; review the plotted points between them.`;
+  }
+  if (peak.value === low.value) {
+    return `No category stands out: all ${spec.rows.length} displayed values are ${formatValue(peak.value)}.`;
+  }
+  const difference = formatValue(peak.value - low.value);
+  return `Prioritize reviewing ${peak.label} (${formatValue(peak.value)}) against ${low.label} (${formatValue(low.value)}); the displayed difference is ${difference}.`;
+}
+function analyzeChartSpecs(specs) {
+  let hasChartData = false;
+  const items = [];
+  specs.forEach(spec => {
+    const points = spec.rows
+      .map(row => ({
+        label: String(row[spec.labelKey] ?? 'Unlabelled'),
+        value: Number(row[spec.valueKey])
+      }))
+      .filter(point => Number.isFinite(point.value));
+    if (!points.length) return;
+    hasChartData = true;
+    if (points.length < 2 || !points.some(point => point.value !== 0)) return;
+    const first = points[0];
+    const last = points[points.length - 1];
+    const peak = points.reduce((highest, point) => point.value > highest.value ? point : highest);
+    const low = points.reduce((lowest, point) => point.value < lowest.value ? point : lowest);
+    const formatValue = value => formatInsightValue(spec, value);
+    const finding = spec.type === 'line'
+      ? peak.value === low.value
+        ? `${spec.title} remained at ${formatValue(first.value)} across ${points.length} displayed points.`
+        : `${spec.title} changed from ${formatValue(first.value)} on ${first.label} to ${formatValue(last.value)} on ${last.label}; displayed values ranged from ${formatValue(low.value)} to ${formatValue(peak.value)}.`
+      : peak.value === low.value
+        ? `${spec.title} was ${formatValue(peak.value)} across ${points.length} displayed categories.`
+        : `${spec.title} ranged from ${formatValue(low.value)} for ${low.label} to ${formatValue(peak.value)} for ${peak.label}.`;
+    items.push({
+      finding,
+      recommendation: chartInsightRecommendation(spec, first, last, peak, low, formatValue),
+    });
+  });
+  return {
+    items,
+    emptyMessage: items.length
+      ? ''
+      : hasChartData
+        ? 'Not enough data available to generate insights and recommendations.'
+        : 'No data available for the selected date range.'
+  };
+}
+function insightsPanelMarkup(specs, category, dateRangeLabel, panelClass = '', loading = false) {
+  const analysis = analyzeChartSpecs(specs);
+  const insights = loading
+    ? '<p class="dashboard-insights-empty" role="status">Loading chart data…</p>'
+    : analysis.items.length
+    ? `<div class="dashboard-insight-grid">${analysis.items.map(item => `<article class="dashboard-insight-card"><strong>Insights</strong><p>${esc(item.finding)}</p><strong>Recommendations</strong><p>${esc(item.recommendation)}</p></article>`).join('')}</div>`
+    : `<p class="dashboard-insights-empty" role="status">${analysis.emptyMessage}</p>`;
+  const categoryLabel = category ? `${esc(category)} · ` : '';
+  const rangeLabel = dateRangeLabel ? ` · ${esc(dateRangeLabel)}` : '';
+  const liveDashboardAttribute = panelClass.includes('dashboard-summary-insights') ? ' data-live-dashboard="business-insights"' : '';
+  return `<section class="panel dashboard-insights-panel ${panelClass}"${liveDashboardAttribute} aria-label="Insights and recommendations"><div class="panel-header"><div><div class="panel-title">Insights &amp; Recommendations</div><div class="panel-subtitle">${categoryLabel}Based on displayed chart data${rangeLabel}</div></div></div>${insights}</section>`;
+}
+function reportInsightsMarkup(reportTab, start, end) {
+  const categories = {
+    daily_revenue: 'Sales Analytics',
+    revenue_trend: 'Revenue Analytics',
+    customer_count: 'Customer Analytics',
+    shift_revenue: 'Shift Revenue Analytics',
+    closed_bill_summary: 'Closed Bills Analytics',
+    food_cost: 'Food Cost Analytics',
+    waste: 'Waste Analytics',
+    inventory: 'Inventory Analytics',
+    production: 'Production Analytics'
+  };
+  const dateRangeLabel = start && end
+    ? `${inventoryActivityDateLabel(start)}–${inventoryActivityDateLabel(end)}`
+    : '';
+  return insightsPanelMarkup(reportChartSpecs, categories[reportTab] || 'Report Analytics', dateRangeLabel, 'report-insights-panel');
 }
 function reservationsPage() {
   const reservations = all('reservations');
@@ -12609,8 +12667,8 @@ document.addEventListener('click', event => {
   }
   const dashboardStatus = event.target.closest('[data-dashboard-status]')?.dataset.dashboardStatus;
   if (dashboardStatus) {
-    state.ingredientStatus = dashboardStatus;
-    state.ingredientExpiryFilter = false;
+    state.ingredientExpiryFilter = dashboardStatus === 'Expiring Soon';
+    state.ingredientStatus = state.ingredientExpiryFilter ? 'All' : dashboardStatus;
     setView('ingredients');
     return;
   }
@@ -13030,7 +13088,6 @@ document.addEventListener('change', event => {
     }
     render();
   }
-  if (event.target.matches('[data-report-group]')) { state.reportGrouping = event.target.value; state.reportPage = 1; render(); }
   if (event.target.matches('[data-report-waste]')) { state.reportIncludeWaste = event.target.checked; state.reportPage = 1; render(); }
   if (event.target.matches('[data-custom-date]')) { state[`customDate${event.target.dataset.customDate === 'from' ? 'From' : 'To'}`] = event.target.value; state.reportPage = 1; render(); }
   if (event.target.matches('[data-reservation-meal]')) { state.reservationMealPeriodFilter = event.target.value === 'All' ? 'All' : event.target.value; state.reservationFilterHighlightGroup = 'meal'; persistReservationFilters(); render(); }
@@ -14140,6 +14197,7 @@ function render({ preserveReportCharts = false } = {}) {
         && reportChartSpecs.every((spec, index) => (
           reportCharts[index].canvas?.id === spec.id
           && reportCharts[index].config.type === spec.type
+          && (spec.type !== 'bar' || reportCharts[index].config.options.indexAxis === spec.indexAxis)
         ));
       if (canReuseCharts) {
         nextChartGrid.replaceWith(previousReportChartGrid);
@@ -14198,6 +14256,7 @@ function render({ preserveReportCharts = false } = {}) {
     loadDashboardReportData();
   }
   if (state.view === 'reports') loadReportData();
+  if (state.view === 'dashboard' && state.role === 'Chef / Kitchen Staff') loadProductionBoard();
   configureRealtimeSubscriptions().catch(error => {
     console.error('Realtime subscription setup failed.', error);
     setSyncState(navigator.onLine ? 'reconnecting' : 'offline', error.message);
@@ -14323,29 +14382,61 @@ function exportRecipeReport(format) {
   URL.revokeObjectURL(url);
 }
 
-function reportChartPanel(id, title, description, rows, valueKey, labelKey, type, unit = '', forceEmpty = false, emptyMessage = 'No data in this range.', dashboardView = '', errorMessage = '', loading = false, dashboardActionLabel = 'Open Report') {
+const sharedChartPresentations = Object.freeze({
+  'Closed-bill revenue by day': { type: 'line', indexAxis: 'x' },
+  'Closed-bill revenue trend': { type: 'line', indexAxis: 'x' },
+  'Closed Bills by Day': { type: 'line', indexAxis: 'x' },
+  'Customers served': { type: 'line', indexAxis: 'x' },
+  'Inventory valuation by category': { type: 'bar', indexAxis: 'y' },
+  'Active stock health by category': { type: 'bar', indexAxis: 'y' },
+  'Ingredients by category': { type: 'bar', indexAxis: 'y' },
+  'Ingredient waste cost by reason': { type: 'doughnut', indexAxis: 'x' },
+  'Ingredient waste quantity by reason': { type: 'doughnut', indexAxis: 'x' },
+  'Waste cost by ingredient': { type: 'bar', indexAxis: 'y' },
+  'Waste quantity by ingredient': { type: 'bar', indexAxis: 'y' },
+  'Portions produced by dish': { type: 'bar', indexAxis: 'y' },
+  'Prepared food waste by dish': { type: 'bar', indexAxis: 'y' },
+  'Food cost over time': { type: 'line', indexAxis: 'x' },
+  'Ingredient waste cost over time': { type: 'line', indexAxis: 'x' },
+  'Prepared food portions wasted': { type: 'line', indexAxis: 'x' },
+  'Combined waste entries': { type: 'line', indexAxis: 'x' },
+  'Reservations by day': { type: 'line', indexAxis: 'x' },
+  'Production by day': { type: 'line', indexAxis: 'x' },
+  'Inventory movements by day': { type: 'line', indexAxis: 'x' },
+  'Reservations by status': { type: 'doughnut', indexAxis: 'x' },
+  'Walk-ins vs. reservations': { type: 'doughnut', indexAxis: 'x' },
+  'Production batches by status': { type: 'doughnut', indexAxis: 'x' },
+  'Revenue by shift': { type: 'bar', indexAxis: 'x' }
+});
+function reportChartPanel(id, title, description, rows, valueKey, labelKey, type, unit = '', forceEmpty = false, emptyMessage = 'No data in this range.', dashboardView = '', errorMessage = '', loading = false, indexAxis = 'x', dashboardClass = '') {
+  const sharedPresentation = sharedChartPresentations[title];
+  const resolvedType = sharedPresentation?.type || type;
+  const resolvedIndexAxis = sharedPresentation?.indexAxis || indexAxis;
   const chartRows = forceEmpty ? [] : rows.filter(item => item[valueKey] !== null && item[valueKey] !== undefined && item[valueKey] !== '' && Number.isFinite(Number(item[valueKey])));
-  if (chartRows.length) reportChartSpecs.push({ id, title, rows: chartRows, valueKey, labelKey, type, unit, dashboard: Boolean(dashboardView) });
+  if (chartRows.length) reportChartSpecs.push({ id, title, rows: chartRows, valueKey, labelKey, type: resolvedType, unit, indexAxis: resolvedIndexAxis });
   const heading = dashboardView
-    ? `<div class="dashboard-summary-heading"><h2 class="panel-title">${esc(title)}</h2><button type="button" class="dashboard-open-report" data-view="${esc(dashboardView)}">${esc(dashboardActionLabel)}</button></div>`
+    ? `<div class="dashboard-summary-heading"><h2 class="panel-title">${esc(title)}</h2></div>`
     : `<h2 class="panel-title">${esc(title)}</h2>`;
   const emptyState = errorMessage
     ? `<div class="error-state dashboard-chart-message" role="alert">${esc(errorMessage)}</div>`
     : loading
       ? '<div class="loading-state dashboard-chart-message" role="status">Loading report data…</div>'
       : `<div class="empty-state dashboard-chart-message" role="status">${esc(emptyMessage)}</div>`;
-  return `<section class="panel report-chart-panel${dashboardView ? ' dashboard-summary-card' : ''}">${heading}<p class="panel-subtitle">${esc(description)}</p>${chartRows.length ? `<div class="report-chart-wrap"><canvas id="${id}" role="img" aria-label="${esc(title)}"></canvas></div>` : emptyState}</section>`;
+  const chartCardHeight = dashboardView && resolvedIndexAxis === 'y' && chartRows.length > 7
+    ? ` style="height:${Math.max(356, 124 + chartRows.length * 24)}px"`
+    : '';
+  return `<section class="panel report-chart-panel${dashboardView ? ' dashboard-summary-card' : ''}${dashboardClass ? ` ${dashboardClass}` : ''}"${chartCardHeight}>${heading}<p class="panel-subtitle">${esc(description)}</p>${chartRows.length ? `<div class="report-chart-wrap"><canvas id="${id}" role="img" aria-label="${esc(title)}"></canvas></div>` : emptyState}</section>`;
 }
 function dashboardReportData(reportTab) {
   const [start, end] = dateRangeBounds();
   return reportServerData[reportDataKey(reportTab, start, end, 1)];
 }
-function dashboardReportChart({ id, title, description, reportTab, rowsKey = 'rows', valueKey, labelKey, type, unit = '', view = 'reports' }) {
+function dashboardReportChart({ id, title, description, reportTab, rowsKey = 'rows', valueKey, labelKey, type, unit = '', view = 'reports', indexAxis = 'x', dashboardClass = '' }) {
   const server = dashboardReportData(reportTab);
   const rows = server && !server.error ? server[rowsKey] || [] : [];
   return reportChartPanel(
     id, title, description, rows, valueKey, labelKey, type, unit,
-    false, 'No data in this range.', view, server?.error || '', !server
+    false, 'No data in this range.', view, server?.error || '', !server, indexAxis, dashboardClass
   );
 }
 function dashboardReportTabsForRole() {
@@ -14385,7 +14476,7 @@ function loadDashboardReportData() {
     .filter(Boolean);
   if (requests.length) {
     Promise.all(requests).then(() => {
-      if (state.view === 'dashboard') render();
+      if (state.view === 'dashboard' || (state.view === 'reports' && state.reportTab === 'closed_bill_summary')) render();
     });
   }
 }
@@ -14419,6 +14510,7 @@ function invalidateReportData(sources = null) {
   return affectedTabs;
 }
 function updateReportChartsFromSpecs() {
+  const palette = reportChartPalette();
   reportChartSpecs.forEach((spec, index) => {
     const chart = reportCharts[index];
     const dataset = chart.data.datasets[0];
@@ -14426,11 +14518,41 @@ function updateReportChartsFromSpecs() {
     dataset.label = spec.title;
     dataset.data = spec.rows.map(item => Number(item[spec.valueKey]));
     if (spec.type === 'doughnut') {
-      const palette = Array.isArray(dataset.backgroundColor) ? dataset.backgroundColor : [];
-      dataset.backgroundColor = spec.rows.map((_, colorIndex) => palette[colorIndex % palette.length]);
+      dataset.backgroundColor = reportChartCategoryColors(spec.rows, spec.labelKey, palette);
     }
     chart.update('none');
   });
+}
+function reportChartPalette() {
+  const rootStyles = getComputedStyle(document.documentElement);
+  const cssColor = name => rootStyles.getPropertyValue(name).trim();
+  return [
+    cssColor('--accent') || '#B55C12',
+    cssColor('--warning') || '#C9A227',
+    cssColor('--danger') || '#C83E37',
+    cssColor('--espresso') || '#2C1E16',
+    cssColor('--info') || '#4F6D8A',
+    cssColor('--success') || '#3B7A57'
+  ];
+}
+function reportChartCategoryColors(rows, labelKey, palette) {
+  const labels = [...new Set(rows.map(item => String(item[labelKey] ?? '')))]
+    .sort((left, right) => left.localeCompare(right));
+  const usedIndexes = new Set();
+  const colorByLabel = new Map();
+  labels.forEach(label => {
+    let hash = 0;
+    for (const character of label.trim().toLowerCase()) {
+      hash = (hash * 31 + character.codePointAt(0)) >>> 0;
+    }
+    let colorIndex = hash % palette.length;
+    for (let attempt = 0; usedIndexes.has(colorIndex) && attempt < palette.length; attempt += 1) {
+      colorIndex = (colorIndex + 1) % palette.length;
+    }
+    usedIndexes.add(colorIndex);
+    colorByLabel.set(label, palette[colorIndex]);
+  });
+  return rows.map(item => colorByLabel.get(String(item[labelKey] ?? '')));
 }
 async function loadRevenueDashboard(force = false, { renderUI = true } = {}) {
   if (!canAccessRevenue() || !state.user || revenueDashboardLoading) return;
@@ -14478,13 +14600,10 @@ function initializeReportCharts() {
   const rootStyles = getComputedStyle(document.documentElement);
   const cssColor = (name) => rootStyles.getPropertyValue(name).trim();
   const accent = cssColor('--accent') || '#B55C12';
-  const espresso = cssColor('--espresso') || '#2C1E16';
-  const sage = cssColor('--success') || '#3B7A57';
   const danger = cssColor('--danger') || '#C83E37';
-  const info = cssColor('--info') || '#4F6D8A';
   const sand = cssColor('--line') || '#E8E0D4';
   const chartText = cssColor('--muted') || '#6B5B4E';
-  const palette = [accent, espresso, sage, danger, info, cssColor('--warning') || '#C9A227'];
+  const palette = reportChartPalette();
   reportChartSpecs.forEach(spec => {
     const canvas = document.getElementById(spec.id);
     if (!canvas) return;
@@ -14499,8 +14618,8 @@ function initializeReportCharts() {
             label: spec.title,
             data: spec.rows.map(item => Number(item[spec.valueKey])),
             borderColor: circular ? '#FFFFFF' : color,
-            backgroundColor: circular ? spec.rows.map((_, index) => palette[index % palette.length]) : spec.type === 'line' ? `${accent}2E` : color,
-            borderWidth: circular ? (spec.dashboard ? 3 : 2) : 2,
+            backgroundColor: circular ? reportChartCategoryColors(spec.rows, spec.labelKey, palette) : spec.type === 'line' ? `${accent}2E` : color,
+            borderWidth: 2,
             fill: spec.type === 'line',
             tension: 0.25,
             borderRadius: spec.type === 'bar' ? 4 : 0,
@@ -14510,7 +14629,8 @@ function initializeReportCharts() {
         options: {
           responsive: true,
           maintainAspectRatio: false,
-          ...(circular && spec.dashboard ? { cutout: '42%' } : {}),
+          ...(spec.type === 'bar' ? { indexAxis: spec.indexAxis || 'x' } : {}),
+          ...(circular ? { cutout: '42%' } : {}),
           interaction: { intersect: false, mode: 'index' },
           plugins: {
             legend: circular ? {
@@ -14526,19 +14646,39 @@ function initializeReportCharts() {
               borderWidth: 1,
               callbacks: {
                 label: context => {
-                  const value = typeof context.parsed === 'number' ? context.parsed : context.parsed.y;
+                  const value = typeof context.parsed === 'number'
+                    ? context.parsed
+                    : context.parsed[spec.indexAxis === 'y' && spec.type === 'bar' ? 'x' : 'y'];
                   return `${context.label ? `${context.label}: ` : ''}${spec.unit === 'currency' ? money(value) : `${Number(value).toLocaleString()}${spec.unit ? ` ${spec.unit}` : ''}`}`;
                 }
               }
             }
           },
           ...(circular ? {} : { scales: {
-            x: { grid: { color: sand }, ticks: { color: chartText, maxRotation: 45, autoSkip: true } },
-            y: {
-              beginAtZero: true,
-              grid: { color: sand },
-              ticks: { color: chartText, callback: value => spec.unit === 'currency' ? money(value) : `${Number(value).toLocaleString()}${spec.unit ? ` ${spec.unit}` : ''}` }
-            }
+            x: spec.indexAxis === 'y' && spec.type === 'bar'
+              ? {
+                beginAtZero: true,
+                grid: { color: sand },
+                ticks: { color: chartText, callback: value => spec.unit === 'currency' ? money(value) : `${Number(value).toLocaleString()}${spec.unit ? ` ${spec.unit}` : ''}` }
+              }
+              : { grid: { color: sand }, ticks: { color: chartText, maxRotation: 45, autoSkip: true } },
+            y: spec.indexAxis === 'y' && spec.type === 'bar'
+              ? {
+                grid: { display: false },
+                ticks: {
+                  color: chartText,
+                  autoSkip: false,
+                  callback: function(value) {
+                    const label = this.getLabelForValue(value);
+                    return label.length > 24 ? `${label.slice(0, 21)}…` : label;
+                  }
+                }
+              }
+              : {
+                beginAtZero: true,
+                grid: { color: sand },
+                ticks: { color: chartText, callback: value => spec.unit === 'currency' ? money(value) : `${Number(value).toLocaleString()}${spec.unit ? ` ${spec.unit}` : ''}` }
+              }
           } })
         }
       });
@@ -14571,9 +14711,45 @@ function reportTable(headers, rows, empty = 'No data in this range.', footer = [
   return `<div class="table-scroll report-table-scroll"><table data-table="report"><thead><tr>${headers.map(item => `<th${isNumericHeader(item) ? ' class="numeric"' : ''} data-column="${esc(item)}">${esc(item)}</th>`).join('')}</tr></thead><tbody>${rows.length ? rows.map(alignCells).join('') : `<tr><td colspan="${headers.length}" class="empty-state">${esc(empty)}</td></tr>`}</tbody>${footerHtml}</table></div>`;
 }
 function reportExport(rows, name) { const output = rows.map(row => row.map(value => `"${String(value ?? '').replace(/"/g, '""')}"`).join(',')).join('\r\n'); const blob = new Blob([output], { type: 'text/csv;charset=utf-8' }); const link = document.createElement('a'); link.href = URL.createObjectURL(blob); link.download = `costtrack-${name}.csv`; link.click(); URL.revokeObjectURL(link.href); }
+async function loadClosedBillDailyChartData(start, end, { preserveCharts = false } = {}) {
+  const reportTab = 'daily_revenue';
+  const key = reportDataKey(reportTab, start, end, 1);
+  if (!start || !end || reportPendingRequests.has(key) || reportServerData[key]) return;
+  reportPendingRequests.add(key);
+  const requestVersion = reportDataVersions.get(reportTab) || 0;
+  try {
+    const data = await window.supabaseRecord.posRevenueReport(
+      reportTab,
+      start,
+      end,
+      reportGroupingFor(reportTab),
+      state.reportIncludeWaste,
+      1,
+      100
+    );
+    if (requestVersion === (reportDataVersions.get(reportTab) || 0)) reportServerData[key] = data;
+  } catch (error) {
+    if (requestVersion === (reportDataVersions.get(reportTab) || 0)) reportServerData[key] = { error: friendlyRpcError(error) };
+  } finally {
+    reportPendingRequests.delete(key);
+    if (state.view === 'reports' && state.reportTab === 'closed_bill_summary') {
+      const [currentStart, currentEnd] = dateRangeBounds();
+      if (currentStart === start && currentEnd === end) {
+        if (requestVersion !== (reportDataVersions.get(reportTab) || 0)) {
+          void loadClosedBillDailyChartData(start, end, { preserveCharts });
+          return;
+        }
+        render({ preserveReportCharts: preserveCharts });
+      }
+    }
+  }
+}
 async function loadReportData({ preserveCharts = false } = {}) {
   const reportTab = state.reportTab;
   const [start, end] = dateRangeBounds(); const key = reportDataKey(reportTab, start, end);
+  if (reportTab === 'closed_bill_summary') {
+    void loadClosedBillDailyChartData(start, end, { preserveCharts });
+  }
   if (!start || !end || reportPendingRequests.has(key) || reportServerData[key]) return;
   reportPendingRequests.add(key);
   const requestVersion = reportDataVersions.get(reportTab) || 0;
@@ -14591,7 +14767,12 @@ async function loadReportData({ preserveCharts = false } = {}) {
     reportPendingRequests.delete(key);
     if (state.view === 'reports') {
       const [currentStart, currentEnd] = dateRangeBounds();
-      if (reportDataKey(state.reportTab, currentStart, currentEnd) === key) {
+      const currentReportKey = reportDataKey(state.reportTab, currentStart, currentEnd);
+      const currentReportUsesDailyRevenue = reportTab === 'daily_revenue'
+        && state.reportTab === 'closed_bill_summary'
+        && currentStart === start
+        && currentEnd === end;
+      if (currentReportKey === key || currentReportUsesDailyRevenue) {
         if (requestVersion !== (reportDataVersions.get(reportTab) || 0)) {
           void loadReportData({ preserveCharts });
           return;
@@ -14613,13 +14794,23 @@ function reportsPage() {
   const tabs = [
     ...revenueTabs.filter(() => canAccessRevenue()),
     ...[['food_cost', 'Food cost'], ['waste', 'Waste'], ['inventory', 'Inventory'], ['production', 'Production']]
-      .filter(([tab]) => tab === 'food_cost' ? canAccessRevenue() : tab === 'inventory' ? ['Administrator', 'Manager', 'Inventory Clerk'].includes(state.role) : tab === 'waste' ? ['Administrator', 'Manager', 'Inventory Clerk'].includes(state.role) : ['Administrator', 'Manager', 'Chef / Kitchen Staff'].includes(state.role))
+      .filter(([tab]) => tab === 'food_cost' ? canAccessRevenue() : tab === 'inventory' ? ['Administrator', 'Manager', 'Inventory Clerk'].includes(state.role) : tab === 'waste' ? ['Administrator', 'Manager', 'Inventory Clerk', 'Chef / Kitchen Staff'].includes(state.role) : ['Administrator', 'Manager', 'Chef / Kitchen Staff'].includes(state.role))
   ];
   if (!tabs.some(([tab]) => tab === state.reportTab)) {
     state.reportTab = tabs[0]?.[0] || 'waste';
   }
   const key = reportDataKey(state.reportTab, start, end); const server = reportServerData[key]; const data = server && !server.error ? server : {};
-  const rows = data.rows || data.by_ingredient || data.valuation_by_category || []; const invalidDateRange = state.dateRange === 'custom' && (!start || !end || start > end); const loading = !server && !invalidDateRange; const error = server?.error; let headers = []; let tableRows = []; let tableFooter = []; let tableEmptyMessage = 'No data in this range.'; let charts = ''; let kpis = ''; let additionalWasteReport = '';
+  const invalidDateRange = state.dateRange === 'custom' && (!start || !end || start > end);
+  const rows = data.rows || data.by_ingredient || data.valuation_by_category || [];
+  const loading = !server && !invalidDateRange;
+  const error = server?.error;
+  const closedBillTrendKey = reportDataKey('daily_revenue', start, end, 1);
+  const closedBillTrendServer = reportServerData[closedBillTrendKey];
+  const closedBillTrendRows = closedBillTrendServer && !closedBillTrendServer.error
+    ? closedBillTrendServer.rows || []
+    : [];
+  const closedBillTrendLoading = state.reportTab === 'closed_bill_summary' && !closedBillTrendServer && !invalidDateRange;
+  let headers = []; let tableRows = []; let tableFooter = []; let tableEmptyMessage = 'No data in this range.'; let charts = ''; let kpis = ''; let additionalWasteReport = '';
   if (state.reportTab === 'food_cost') { headers = ['Period', 'Revenue', 'Food cost', 'Food cost %']; tableRows = rows.map(item => `<tr><td>${esc(item.period)}</td><td>${money(item.revenue)}</td><td>${money(item.food_cost)}</td><td class="${item.food_cost_pct > 32 ? 'negative' : 'positive'}">${item.food_cost_pct == null ? '—' : `${Number(item.food_cost_pct).toFixed(1)}%`}</td></tr>`); charts = reportChartPanel('reportFoodCostChart', 'Food cost over time', 'Food cost percentage by reporting period.', rows, 'food_cost_pct', 'period', 'line', '%', !reportHasClosedBills(rows), 'No closed bills in this range.'); kpis = `${metric('Food cost %', rows.some(item => item.revenue) ? `${(rows.reduce((sum, item) => sum + Number(item.food_cost || 0), 0) / Math.max(rows.reduce((sum, item) => sum + Number(item.revenue || 0), 0), 1) * 100).toFixed(1)}%` : '—', '♨', 'orange-icon', 'Target 32%')}${metric('Closed-bill revenue', money(rows.reduce((sum, item) => sum + Number(item.revenue || 0), 0)), '₱', 'green-icon', rows.some(item => item.revenue) ? 'Closed bills only' : 'No closed-bill revenue in this range')}`; }
   else if (['daily_revenue', 'revenue_trend'].includes(state.reportTab)) {
     headers = [state.reportTab === 'daily_revenue' ? 'Business date' : 'Period', 'Closed bills', 'Net revenue', 'Discounts', 'Customers', 'Voided bills', 'Voided amount'];
@@ -14635,7 +14826,7 @@ function reportsPage() {
   else if (state.reportTab === 'customer_count') {
     headers = ['Period', 'Closed bills', 'Adults', 'Senior/PWD', 'Kids', 'Comped', 'Customers served'];
     tableRows = rows.map(item => `<tr><td>${esc(item.period)}</td><td>${Number(item.closed_bill_count || 0)}</td><td>${Number(item.adult_count || 0)}</td><td>${Number(item.senior_count || 0)}</td><td>${Number(item.kids_count || 0)}</td><td>${Number(item.comped_count || 0)}</td><td>${Number(item.customers_served || 0)}</td></tr>`);
-    charts = reportChartPanel('reportCustomerChart', 'Customers served', 'Actual bill counts; no estimate is used.', rows, 'customers_served', 'period', 'bar', 'customers', !reportHasClosedBills(rows), 'No closed bills in this range.');
+    charts = reportChartPanel('reportCustomerChart', 'Customers served', 'Actual bill counts; no estimate is used.', rows, 'customers_served', 'period', 'line', 'customers', !reportHasClosedBills(rows), 'No closed bills in this range.');
     kpis = `${metric('Customers served', rows.reduce((sum, item) => sum + Number(item.customers_served || 0), 0), '♙', 'purple-icon', 'Actual bill counts')}${metric('Closed bills', rows.reduce((sum, item) => sum + Number(item.closed_bill_count || 0), 0), '▤', 'green-icon', 'Source: closed POS bills')}`;
   }
   else if (state.reportTab === 'shift_revenue') {
@@ -14647,6 +14838,21 @@ function reportsPage() {
   else if (state.reportTab === 'closed_bill_summary') {
     headers = ['Bill #', 'Business date', 'Closed at', 'Shift', 'Subtotal', 'Service charge', 'Discount', 'Net revenue', 'Adults', 'Senior/PWD', 'Kids', 'Comped', 'Served', 'Deposit applied'];
     tableRows = rows.map(item => `<tr><td>${esc(item.bill_number)}</td><td>${esc(item.business_date)}</td><td>${esc(formatOperationalDateTime(item.closed_at))}</td><td>${esc(item.shift_code || '—')}</td><td>${money(item.subtotal)}</td><td>${money(item.service_charge)}</td><td>${money(item.discount_total)}</td><td>${money(item.net_revenue)}</td><td>${Number(item.adult_count || 0)}</td><td>${Number(item.senior_count || 0)}</td><td>${Number(item.kids_count || 0)}</td><td>${Number(item.comped_count || 0)}</td><td>${Number(item.customers_served || 0)}</td><td>${money(item.deposit_applied)}</td></tr>`);
+    charts = reportChartPanel(
+      'reportClosedBillsByDayChart',
+      'Closed Bills by Day',
+      'Closed bill counts by business date.',
+      closedBillTrendRows,
+      'closed_bill_count',
+      'period',
+      'line',
+      'bills',
+      !reportHasClosedBills(closedBillTrendRows),
+      'No closed bills in this range.',
+      '',
+      closedBillTrendServer?.error || '',
+      closedBillTrendLoading
+    );
     kpis = `${metric('Bills in range', Number(data.total_rows || 0), '▤', 'purple-icon', 'Closed status only')}${metric('Page revenue', money(rows.reduce((sum, item) => sum + Number(item.net_revenue || 0), 0)), '₱', 'green-icon', `Page ${data.page || state.reportPage}`)}`;
   }
   else if (state.reportTab === 'waste') {
@@ -14713,18 +14919,6 @@ function reportsPage() {
     charts = reportChartPanel('reportProductionChart', 'Portions produced by dish', 'Recorded portions produced, grouped by dish.', data.rows || [], 'covers_produced', 'recipe', 'bar', 'portions');
     kpis = metric('Batches', (data.rows || []).reduce((sum, item) => sum + Number(item.batches || 0), 0), '♨', 'orange-icon', 'Production logs');
   }
-  const legacyRecords = start && end && start <= end
-    ? revenueRecords().filter(item => item.business_date >= start && item.business_date <= end)
-    : [];
-  const legacyRows = legacyRecords
-    .slice()
-    .sort((left, right) => String(right.business_date || '').localeCompare(String(left.business_date || '')))
-    .slice(0, 30)
-    .map(item => `<tr class="${item.status === 'Voided' ? 'is-voided' : ''}"><td><strong>${esc(item.business_date)}</strong></td><td>${esc(item.meal_period)}</td><td>${Number(item.adult_customers || 0)}</td><td>${Number(item.child_customers || 0)}</td><td>${Number(item.senior_pwd_customers || 0)}</td><td>${Number(item.total_customers || 0)}</td><td class="numeric">${money(item.total_revenue)}</td><td><span class="status">${esc(item.status || 'Archived')}</span></td></tr>`)
-    .join('') || '<tr><td colspan="8" class="empty-table">No archived legacy revenue records in this range.</td></tr>';
-  const legacyArchive = canAccessRevenue()
-    ? `<details class="panel legacy-revenue-archive"><summary>Legacy revenue archive · excluded from closed-bill totals</summary><p class="panel-subtitle">Historical revenue_records are preserved for reference only. Use this archive only for legacy history; current sales reporting is based on closed POS bills.</p><div class="table-scroll"><table><thead><tr><th>Date</th><th>Meal period</th><th>Adults</th><th>Children</th><th>Senior/PWD</th><th>Customers</th><th>Archived amount</th><th>Legacy status</th></tr></thead><tbody>${legacyRows}</tbody></table></div></details>`
-    : '';
   const pageCount = Math.max(1, Math.ceil(Number(data.total_rows || 0) / Number(data.page_size || 100)));
   const pagination = state.reportTab === 'closed_bill_summary'
     ? `<div class="toolbar-inline report-pagination"><button class="ghost-btn compact-btn" data-action="report-page" data-page="${Math.max(1, state.reportPage - 1)}" ${state.reportPage <= 1 ? 'disabled' : ''}>Previous</button><span>Page ${state.reportPage} of ${pageCount} · ${Number(data.total_rows || 0)} bills</span><button class="ghost-btn compact-btn" data-action="report-page" data-page="${Math.min(pageCount, state.reportPage + 1)}" ${state.reportPage >= pageCount ? 'disabled' : ''}>Next</button></div>`
@@ -14734,8 +14928,12 @@ function reportsPage() {
     ? 'Ingredient waste remains valued at current ingredient cost. Prepared-food waste is tracked in portions, separately from raw-stock units; combined waste totals count entries rather than adding unlike quantities.'
     : state.reportTab === 'food_cost'
       ? 'New production logs use cost snapshots. Older logs are estimated from current ingredient costs; waste is valued at current cost.'
-      : 'Net sales exclude voided bills, deposits, and all legacy revenue records.';
-  return `${pageHeader('Management insight', 'Reports & analytics', 'Revenue and customer counts derive from closed POS bills. Deposits and cash movements are shown separately in operational reports.', `<button class="ghost-btn" data-action="print-report">Print / PDF</button> <button class="secondary-btn" data-action="export-report">Export CSV</button>`)}<div class="report-toolbar"><div class="report-tabs" role="tablist" aria-label="Report categories">${tabs.map(([tab, label]) => `<button type="button" role="tab" aria-selected="${state.reportTab === tab}" class="${state.reportTab === tab ? 'active' : ''}" data-report-tab="${tab}">${label}</button>`).join('')}</div>${dateRangeControls()}<label>Group by<select data-report-group ${state.reportTab === 'daily_revenue' ? 'disabled' : ''}><option value="day" ${state.reportGrouping === 'day' ? 'selected' : ''}>Day</option><option value="week" ${state.reportGrouping === 'week' ? 'selected' : ''}>Week</option><option value="month" ${state.reportGrouping === 'month' ? 'selected' : ''}>Month</option></select></label>${state.reportTab === 'food_cost' ? `<label class="filter-check"><input type="checkbox" data-report-waste ${state.reportIncludeWaste ? 'checked' : ''}> Include logged waste</label>` : ''}</div>${invalidDateRange ? '<div class="panel error-state" role="alert">Choose a valid custom date range to view this report.</div>' : loading ? '<div class="panel loading-state" role="status">Loading report…</div>' : error ? `<div class="panel error-state" role="alert">${esc(error)} <button class="ghost-btn" data-action="retry-report">Retry</button></div>` : `<div class="report-disclaimer">${disclaimer}</div><div class="metric-grid">${kpis}</div><div class="report-chart-grid">${charts}</div><div class="panel ${reportTableClass}">${state.reportTab === 'waste' ? '<h2>Top wasted ingredients</h2>' : ''}${reportTable(headers, tableRows, tableEmptyMessage, tableFooter)}${pagination}</div>${additionalWasteReport}`}${kitchenHistoricalInsights(state.reportTab)}${legacyArchive}`;
+      : 'Net sales exclude voided bills and deposits; cash movements are shown separately in operational reports.';
+  const categoryInsights = !invalidDateRange && !loading && !error && !closedBillTrendLoading
+    ? reportInsightsMarkup(state.reportTab, start, end)
+    : '';
+  const reportToolbar = `<div class="report-toolbar"><div class="report-tabs" role="tablist" aria-label="Report categories">${tabs.map(([tab, label]) => `<button type="button" role="tab" aria-selected="${state.reportTab === tab}" class="${state.reportTab === tab ? 'active' : ''}" data-report-tab="${tab}">${label}</button>`).join('')}</div>${dateRangeControls()}${state.reportTab === 'food_cost' ? `<label class="filter-check"><input type="checkbox" data-report-waste ${state.reportIncludeWaste ? 'checked' : ''}> Include logged waste</label>` : ''}</div>`;
+  return `${pageHeader('Management insight', 'Reports & analytics', 'Revenue and customer counts derive from closed POS bills. Deposits and cash movements are shown separately in operational reports.', `<button class="ghost-btn" data-action="print-report">Print / PDF</button> <button class="secondary-btn" data-action="export-report">Export CSV</button>`)}${reportToolbar}${invalidDateRange ? '<div class="panel error-state" role="alert">Choose a valid custom date range to view this report.</div>' : loading ? '<div class="panel loading-state" role="status">Loading report…</div>' : error ? `<div class="panel error-state" role="alert">${esc(error)} <button class="ghost-btn" data-action="retry-report">Retry</button></div>` : `<div class="report-disclaimer">${disclaimer}</div><div class="metric-grid">${kpis}</div><div class="report-chart-grid">${charts}</div>${categoryInsights}<div class="panel ${reportTableClass}">${state.reportTab === 'waste' ? '<h2>Top wasted ingredients</h2>' : ''}${reportTable(headers, tableRows, tableEmptyMessage, tableFooter)}${pagination}</div>${additionalWasteReport}`}`;
 }
 
 let backdropMouseDown = null;
